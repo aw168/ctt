@@ -1,47 +1,91 @@
-// CFTeleTrans (CTT) - 加固版
-//
-// 环境变量 (Workers: 设置 > 变量和机密):
-//   BOT_TOKEN_ENV                必填  Telegram Bot Token
-//   GROUP_ID_ENV                 必填  后台话题群组 ID (形如 -100xxxxxxxxxx)
-//   MAX_MESSAGES_PER_MINUTE_ENV  可选  每分钟消息上限，默认 40
-//   TURNSTILE_SITE_KEY_ENV       可选  Cloudflare Turnstile Site Key  ┐ 两个都配置才启用 Turnstile 网页验证
-//   TURNSTILE_SECRET_KEY_ENV     可选  Cloudflare Turnstile Secret Key ┘ (强烈推荐，用于挡广告机器人)
-//   ADMIN_KEY_ENV                可选  配置后才能使用 /registerWebhook /unRegisterWebhook /checkTables (?key=...)
-//   TOPIC_TTL_DAYS_ENV           可选  话题多少天无消息后自动删除，不配置或 0 = 不删除
-//   BASE_URL_ENV                 可选  自定义访问域名 (如 https://bot.example.com)，配置后固定用于 Webhook 与验证链接
-//   DISABLE_UPDATE_CHECK_ENV     可选  填 true 则首页不再检查 GitHub 上是否有新版本
-// 绑定: D1 (D1 数据库，变量名必须是 D1)
-//
-// 首次部署后访问一次 Worker 首页即可自动建表并注册 Webhook。
-// 更新方法：直接用新版 _worker.js 覆盖旧代码并部署即可，数据库会自动升级，无需任何手动迁移。
+/**
+ * CFTeleTrans (CTT) v2.0.0 - Telegram 私聊消息分组转发机器人 (Cloudflare Workers / Pages + D1)
+ * 项目主页: https://github.com/iawooo/ctt
+ *
+ * ───────────────────────── 环境变量说明 (Workers: 设置 > 变量和机密) ─────────────────────────
+ *   BOT_TOKEN_ENV                [必填] Telegram Bot Token (形如 123456789:AAH...)
+ *   GROUP_ID_ENV                 [必填] 后台话题超级群组 ID (形如 -100xxxxxxxxxx，需开启话题功能并将机器人设为管理员)
+ *   D1                           [必填] Cloudflare D1 数据库绑定 (绑定变量名必须大写 D1)
+ *
+ *   MAX_MESSAGES_PER_MINUTE_ENV  [可选] 单用户每分钟最大消息数，默认 40
+ *   VERIFY_MODE_ENV              [可选] 默认验证模式: button (多题型按钮，默认) | image (内置图形验证码) | turnstile (Turnstile 网页验证)
+ *                                       注：若同时配置了下方两个 Turnstile 密钥且未指定 VERIFY_MODE_ENV，则自动默认使用 turnstile；
+ *                                       管理员也可随时在群话题发送 /admin 在面板中一键切换验证模式。
+ *   TURNSTILE_SITE_KEY_ENV       [可选] Cloudflare Turnstile Site Key  ┐ 两个同时配置即可启用 Turnstile 人机验证
+ *   TURNSTILE_SECRET_KEY_ENV     [可选] Cloudflare Turnstile Secret Key ┘ (强烈推荐，彻底拦截脚本广告号)
+ *   WEBHOOK_SECRET_ENV           [可选] 自定义 Webhook secret_token；不填则基于 BOT_TOKEN 自动派生高强度密钥
+ *   ADMIN_KEY_ENV                [可选] 管理维护接口密钥；配置后访问 /registerWebhook、/unRegisterWebhook、/checkTables 需带 ?key=密钥
+ *                                       不配置时 /registerWebhook 与 /checkTables 可直接访问（兼容 1.x），/unRegisterWebhook 需页面确认
+ *   TOPIC_TTL_DAYS_ENV           [可选] 话题超过多少天无消息后自动清理删除，默认 0 (不自动删除)
+ *   BASE_URL_ENV                 [可选] 固定外部访问域名 (如 https://bot.example.com)，绑定自定义域名时建议填写
+ *   START_MESSAGE_ENV            [可选] 自定义验证通过 /start 顶部欢迎说明文本（优先于远程 start.md）
+ *   NOTIFICATION_MESSAGE_ENV     [可选] 自定义新建话题置顶消息底部说明文本（优先于远程 notification.md）
+ *   DISABLE_UPDATE_CHECK_ENV     [可选] 设为 true 时关闭首页 GitHub 最新版本检查
+ *
+ * ───────────────────────── 部署与无损升级说明 ─────────────────────────
+ *   1. 首次部署：绑定 D1 并填好 BOT_TOKEN_ENV、GROUP_ID_ENV 后，浏览器打开一次 Worker 域名（或 /registerWebhook）即可自动建表并绑定 Webhook。
+ *   2. 老版本升级：直接用本文件全选覆盖旧的 _worker.js 点击部署即可，1.x 原有用户状态、黑名单、话题映射均自动无损升级保留。
+ */
 
 const VERSION = '2.0.0';
 const GITHUB_REPO = 'iawooo/ctt';
+const REPO_URL = `https://github.com/${GITHUB_REPO}`;
 
-const VERIFIED_TTL = 24 * 3600;      // 验证通过有效期(秒)
-const CHALLENGE_TTL = 300;           // 验证题有效期(秒)
-const MAX_FAILS = 3;                 // 连续答错次数上限
-const FAIL_LOCK_SECONDS = 600;       // 答错过多后的冷却时间(秒)
-const START_RATE_WINDOW = 5 * 60 * 1000;
-const UNVERIFIED_MAX_PER_MIN = 10;   // 未验证用户每分钟最多触发 10 次响应，之后静默丢弃
-const PROBE_INTERVAL = 120;          // 非文本消息转发前，话题路由校验的最小间隔(秒)
-const REPO_URL = 'https://github.com/iawooo/ctt';
+// ───────────────────────── 核心运行参数 ─────────────────────────
+const VERIFIED_TTL_SECONDS = 24 * 3600;       // 验证通过有效期：24 小时
+const CHALLENGE_TTL_SECONDS = 300;            // 单次验证挑战有效期：5 分钟
+const MAX_VERIFY_FAILS = 3;                   // 连续验证错误次数上限：3 次
+const FAIL_LOCK_SECONDS = 600;                // 连续答错后的冷却封禁时长：10 分钟
+const START_RATE_WINDOW_MS = 5 * 60 * 1000;   // 已验证用户 /start 频率限制窗口：5 分钟
+const RATE_WINDOW_MS = 60 * 1000;             // 普通消息频率限制窗口：1 分钟
+const UNVERIFIED_MAX_PER_MIN = 10;            // 未验证用户每分钟最大交互上限，超出后静默丢弃防刷额度
+const PROBE_INTERVAL_SECONDS = 120;           // 媒体/复制类消息的话题存活探针最小间隔：120 秒
+const MAINTENANCE_INTERVAL_MS = 3600 * 1000;  // 自动清理维护任务执行间隔：1 小时
+const RAW_CACHE_TTL_MS = 30 * 60 * 1000;      // 远程 start.md / notification.md 内存缓存时间：30 分钟
+const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;   // Webhook 最大请求体：1 MB
+const MAX_FORM_BODY_BYTES = 64 * 1024;        // 验证表单最大请求体：64 KB
 
-// 欢迎语/置顶说明改为内置，不再运行时从第三方仓库拉取（避免远程内容被篡改、植入广告）
-const START_TEXT = `本机器人项目地址：${REPO_URL}`;
-const NOTIFICATION_TEXT =
-  '🛡️管理员面板：在本话题回复 /admin 打开面板\n' +
-  '➡️拉黑/解除拉黑  ➡️开关验证码  ➡️查询黑名单  ➡️删除用户';
+// 远程 Raw 地址（兼容 1.x 动态说明，带严格超时与本地兜底，绝不阻塞主流程）
+const RAW_START_URL = 'https://raw.githubusercontent.com/iawooo/ctt/refs/heads/main/CFTeleTrans/start.md';
+const RAW_NOTIFICATION_URL = 'https://raw.githubusercontent.com/iawooo/ctt/refs/heads/main/CFTeleTrans/notification.md';
 
-const SERVICE_KEYS = ['forum_topic_created', 'forum_topic_edited', 'forum_topic_closed', 'forum_topic_reopened',
-  'general_forum_topic_hidden', 'general_forum_topic_unhidden', 'pinned_message', 'new_chat_members',
-  'left_chat_member', 'new_chat_title', 'new_chat_photo', 'delete_chat_photo', 'message_auto_delete_timer_changed',
+const DEFAULT_START_TEXT =
+  `本机器人项目地址：\n${REPO_URL}\n\n欢迎 fork，留下你的 star 再走吧！`;
+
+const DEFAULT_NOTIFICATION_TEXT =
+  '🛡️管理员面板按钮功能说明\n' +
+  '=================\n' +
+  '⚙️在本话题中发送 /admin 命令可打开管理员面板，也支持快捷命令：/status、/block、/unblock、/verify_user、/reset_user <ID>\n\n' +
+  '--- 🔘按钮功能 ---\n' +
+  '➡️拉黑/解除拉黑：屏蔽或恢复该用户消息转发\n' +
+  '➡️开关验证码：全局开启或关闭人机验证\n' +
+  '➡️切换验证模式：多题型按钮 / 图形验证码 / Turnstile\n' +
+  '➡️重置用户验证：解除该用户验证冷却或重置验证状态\n' +
+  '➡️查询黑名单：列出当前所有被拉黑用户 ID\n' +
+  '➡️开关用户Raw：显示或隐藏用户端欢迎页项目说明\n' +
+  '➡️删除用户：清空该用户全部状态与话题映射';
+
+// Telegram 服务类通知字段（不作为聊天内容转发）
+const SERVICE_KEYS = [
+  'forum_topic_created', 'forum_topic_edited', 'forum_topic_closed', 'forum_topic_reopened',
+  'general_forum_topic_hidden', 'general_forum_topic_unhidden', 'pinned_message',
+  'new_chat_members', 'left_chat_member', 'new_chat_title', 'new_chat_photo', 'delete_chat_photo',
+  'group_chat_created', 'supergroup_chat_created', 'channel_chat_created',
+  'message_auto_delete_timer_changed', 'migrate_to_chat_id', 'migrate_from_chat_id',
   'write_access_allowed', 'video_chat_scheduled', 'video_chat_started', 'video_chat_ended',
-  'video_chat_participants_invited', 'chat_background_set', 'boost_added', 'giveaway_created',
-  'giveaway', 'giveaway_winners', 'giveaway_completed'];
-const CONTENT_KEYS = ['text', 'caption', 'photo', 'video', 'audio', 'voice', 'document', 'sticker',
-  'animation', 'video_note', 'contact', 'location', 'venue', 'poll', 'dice', 'game', 'story', 'paid_media', 'invoice'];
+  'video_chat_participants_invited', 'chat_background_set', 'boost_added',
+  'giveaway_created', 'giveaway', 'giveaway_winners', 'giveaway_completed',
+  'successful_payment', 'refunded_payment', 'users_shared', 'chat_shared'
+];
 
+// Telegram 有效用户内容字段（至少命中其一才转发）
+const CONTENT_KEYS = [
+  'text', 'caption', 'photo', 'video', 'audio', 'voice', 'document', 'sticker',
+  'animation', 'video_note', 'contact', 'location', 'venue', 'poll', 'dice',
+  'game', 'story', 'paid_media', 'invoice'
+];
+
+// ───────────────────────── D1 数据库表结构定义 ─────────────────────────
 const SCHEMA = {
   user_states: {
     chat_id: 'TEXT PRIMARY KEY',
@@ -71,167 +115,541 @@ const SCHEMA = {
     last_active: 'INTEGER',
     verified_at: 'INTEGER'
   },
-  settings: { key: 'TEXT PRIMARY KEY', value: 'TEXT' },
-  processed_updates: { update_id: 'INTEGER PRIMARY KEY', created_at: 'INTEGER' },
-  locks: { name: 'TEXT PRIMARY KEY', owner: 'TEXT', expires_at: 'INTEGER' }
+  settings: {
+    key: 'TEXT PRIMARY KEY',
+    value: 'TEXT'
+  },
+  processed_updates: {
+    update_id: 'INTEGER PRIMARY KEY',
+    created_at: 'INTEGER'
+  },
+  locks: {
+    name: 'TEXT PRIMARY KEY',
+    owner: 'TEXT',
+    expires_at: 'INTEGER'
+  }
 };
-// 表结构指纹：结构变化时自动变化，无需手动维护版本号。数据库里记录的指纹与之相同时跳过建表/补列，减少冷启动开销。
+
+// 自动计算表结构指纹：当 SCHEMA 变化时自动触发建表/补列，平时冷启动只需 1 次轻量查询
 const SCHEMA_VERSION = (() => {
-  let h = 5381;
-  for (const ch of JSON.stringify(SCHEMA)) h = ((h << 5) + h + ch.charCodeAt(0)) >>> 0;
-  return 'v' + h.toString(16);
+  let hash = 5381;
+  const serialized = JSON.stringify(SCHEMA);
+  for (let i = 0; i < serialized.length; i++) {
+    hash = ((hash << 5) + hash + serialized.charCodeAt(i)) >>> 0;
+  }
+  return 'v' + hash.toString(16);
 })();
 
-class LRUCache {
-  constructor(maxSize) { this.maxSize = maxSize; this.cache = new Map(); }
-  get(key) {
-    const v = this.cache.get(key);
-    if (v !== undefined) { this.cache.delete(key); this.cache.set(key, v); }
-    return v;
+// ───────────────────────── 带容量上限与过期时间的 LRU 缓存 ─────────────────────────
+class TTLCache {
+  constructor(maxSize) {
+    this.maxSize = maxSize;
+    this.cache = new Map();
   }
-  set(key, value) {
+
+  get(key) {
+    const entry = this.cache.get(key);
+    if (!entry) return undefined;
+    if (entry.exp <= Date.now()) {
+      this.cache.delete(key);
+      return undefined;
+    }
     this.cache.delete(key);
-    if (this.cache.size >= this.maxSize) this.cache.delete(this.cache.keys().next().value);
-    this.cache.set(key, value);
+    this.cache.set(key, entry);
+    return entry.val;
+  }
+
+  set(key, val, ttlMs) {
+    this.cache.delete(key);
+    if (this.cache.size >= this.maxSize) {
+      const now = Date.now();
+      for (const [k, v] of this.cache) {
+        if (v.exp <= now) this.cache.delete(k);
+        if (this.cache.size < this.maxSize) break;
+      }
+      if (this.cache.size >= this.maxSize) {
+        const oldestKey = this.cache.keys().next().value;
+        if (oldestKey !== undefined) this.cache.delete(oldestKey);
+      }
+    }
+    this.cache.set(key, { val, exp: Date.now() + ttlMs });
+  }
+
+  delete(key) {
+    this.cache.delete(key);
+  }
+
+  clear() {
+    this.cache.clear();
   }
 }
 
-// 模块级缓存只放"不会引起不一致"的数据：用户资料、管理员身份(短 TTL)、一次性初始化标记。
-// 所有业务状态（验证/拉黑/话题映射/计数）一律以 D1 为准，避免多个 isolate 之间缓存不一致。
-const userInfoCache = new LRUCache(1000);
-const adminCache = new LRUCache(200);
-let schemaPromise = null;
-let forceSchema = false;   // 运行中发现缺表/缺列时，下次强制完整修复，忽略指纹跳过
-let updateCache = { exp: 0, text: '' };
-let webhookInit = { key: null, promise: null };
-let lastWebhookFix = 0;
-let lastMaintenance = 0;
-let homeCache = { key: null, exp: 0, body: null, status: 200 };   // 首页自检结果缓存，避免被公开访问放大为对 Telegram/D1 的调用
-let routingCheck = true;   // 校验消息是否真的落在目标话题；若发现 Telegram 不回传 message_thread_id 则自动关闭(见 createForumTopic)
+// 模块级只读辅助缓存（所有核心业务状态如验证、黑名单、话题映射、限流计数均严格以 D1 为准，确保多实例强一致）
+const userInfoCache = new TTLCache(1000);
+const adminStatusCache = new TTLCache(256);
+const rawContentCache = new TTLCache(16);
 
+let schemaInitPromise = null;
+let forceSchemaRepair = false;
+let updateCheckCache = { exp: 0, text: '' };
+let webhookSetupState = { key: null, promise: null };
+let lastWebhookAutoFixMs = 0;
+let lastMaintenanceMs = 0;
+let homeDiagCache = { key: null, exp: 0, report: null };
+let routingThreadCheckEnabled = true;
+
+// ───────────────────────── 基础工具与密码学安全随机函数 ─────────────────────────
 const nowMs = () => Date.now();
 const nowSec = () => Math.floor(Date.now() / 1000);
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function randInt(min, max) { // 含两端，使用密码学安全随机数 + 拒绝采样，无模偏差
+// 兼容 1.x 旧版 D1 中可能存储的 BOOLEAN (0/1, true/false, 'true'/'false')
+function asBool(val) {
+  if (val === true || val === 1 || val === '1') return true;
+  if (typeof val === 'string' && val.trim().toLowerCase() === 'true') return true;
+  return false;
+}
+
+// 使用 Web Crypto CSPRNG + 拒绝采样生成无模偏差的随机整数 [min, max]
+function randInt(min, max) {
   const range = max - min + 1;
+  if (range <= 1) return min;
   const limit = Math.floor(0x100000000 / range) * range;
   const buf = new Uint32Array(1);
-  do { crypto.getRandomValues(buf); } while (buf[0] >= limit);
+  do {
+    crypto.getRandomValues(buf);
+  } while (buf[0] >= limit);
   return min + (buf[0] % range);
 }
-function randHex(bytes) {
-  const buf = new Uint8Array(bytes);
+
+function randHex(byteLen) {
+  const buf = new Uint8Array(byteLen);
   crypto.getRandomValues(buf);
-  return [...buf].map(b => b.toString(16).padStart(2, '0')).join('');
+  let out = '';
+  for (let i = 0; i < buf.length; i++) {
+    out += buf[i].toString(16).padStart(2, '0');
+  }
+  return out;
 }
+
 function shuffle(arr) {
   for (let i = arr.length - 1; i > 0; i--) {
     const j = randInt(0, i);
-    [arr[i], arr[j]] = [arr[j], arr[i]];
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
   }
   return arr;
 }
-async function sha256Hex(s) {
-  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('');
+
+async function sha256Hex(input) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(input)));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
+
+// 常量时间字符串比对，防止时序侧信道攻击
 function timingSafeEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  let r = 0;
-  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return r === 0;
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const len = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
 }
+
 function compareVersions(a, b) {
-  const pa = String(a).split('.').map(n => parseInt(n, 10) || 0);
-  const pb = String(b).split('.').map(n => parseInt(n, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] || 0) - (pb[i] || 0);
-    if (d) return d > 0 ? 1 : -1;
+  const pa = String(a).split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b).split('.').map((n) => parseInt(n, 10) || 0);
+  const maxLen = Math.max(pa.length, pb.length);
+  for (let i = 0; i < maxLen; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
   }
   return 0;
 }
+
+// 按 Unicode 码点安全截断，绝不切碎 Emoji 代理对
+function sliceCodePoints(str, maxPoints) {
+  return Array.from(String(str || '')).slice(0, maxPoints).join('');
+}
+
+// 清理不可见字符与控制字符，生成合法的 Telegram 话题标题 (1~120 码点)
 function sanitizeTopicTitle(raw, fallback) {
   const cleaned = String(raw || '')
     .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u3164\u2800]+/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
-  const sliced = Array.from(cleaned).slice(0, 120).join('').trim();
+  const sliced = sliceCodePoints(cleaned, 120).trim();
   return sliced || fallback;
 }
-function domainRank(o) {
-  if (!o || !o.startsWith('https://')) return 0;
-  try {
-    const h = new URL(o).hostname.toLowerCase();
-    if (h.endsWith('.pages.dev') && h.split('.').length > 3) return 1; // Pages 预览域名
-    if (h.endsWith('.workers.dev') || h.endsWith('.pages.dev')) return 2;
-    return 3; // 自定义域名优先，防止被默认 workers.dev/pages.dev 覆盖
-  } catch (_) { return 0; }
-}
-function extractWebhookOrigin(u) {
-  if (!u || typeof u !== 'string' || !u.startsWith('https://')) return null;
-  try { return new URL(u).origin; } catch (_) { return null; }
-}
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function sanitizePreviewText(raw, maxPoints = 24) {
+  const cleaned = String(raw || '')
+    .replace(/[\u0000-\u001F\u007F-\u009F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  const points = Array.from(cleaned);
+  return points.length > maxPoints ? points.slice(0, maxPoints).join('') + '…' : cleaned;
 }
 
+function escapeHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[ch]));
+}
+
+// 识别 Cloudflare 在线代码编辑器预览沙箱或非 HTTPS 本地调试请求，避免将临时预览域名误注册为正式 Webhook
+function isEphemeralPreviewOrigin(originStr, request) {
+  if (!originStr || !originStr.startsWith('https://')) return true;
+  if (request && (request.headers.has('cf-ew-preview-server') || request.headers.get('x-cf-preview') === '1')) {
+    return true;
+  }
+  try {
+    const host = new URL(originStr).hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1' || host.endsWith('.cloudflareworkers.com')) {
+      return true;
+    }
+    return false;
+  } catch (_) {
+    return true;
+  }
+}
+
+// 域名优先级：自定义域名 (3) > 正式 workers.dev / pages.dev (2) > Pages 分支预览域名 (1) > 无效/临时域名 (0)
+function domainRank(originStr) {
+  if (!originStr || !originStr.startsWith('https://')) return 0;
+  try {
+    const host = new URL(originStr).hostname.toLowerCase();
+    if (host.endsWith('.cloudflareworkers.com') || host === 'localhost' || host === '127.0.0.1') return 0;
+    if (host.endsWith('.pages.dev') && host.split('.').length > 3) return 1;
+    if (host.endsWith('.workers.dev') || host.endsWith('.pages.dev')) return 2;
+    return 3;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function extractWebhookOrigin(webhookUrl) {
+  if (!webhookUrl || typeof webhookUrl !== 'string' || !webhookUrl.startsWith('https://')) return null;
+  try {
+    return new URL(webhookUrl).origin;
+  } catch (_) {
+    return null;
+  }
+}
+
+// ───────────────────────── 多题型人机验证与内置 SVG 图形验证码引擎 ─────────────────────────
+const CN_DIGITS = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+
+function toChineseNumber(n) {
+  if (n <= 10) return CN_DIGITS[n];
+  if (n < 20) return '十' + (n % 10 === 0 ? '' : CN_DIGITS[n % 10]);
+  const tens = Math.floor(n / 10);
+  const ones = n % 10;
+  return CN_DIGITS[tens] + '十' + (ones === 0 ? '' : CN_DIGITS[ones]);
+}
+
+function buildNumericDistractors(answer, count = 4) {
+  const set = new Set([answer]);
+  // 加入一个同个位数的干扰项，防止尾数猜测
+  const sameUnitOffset = (randInt(1, 3) * 10) * (randInt(0, 1) === 1 ? 1 : -1);
+  if (answer + sameUnitOffset > 0 || answer < 0) {
+    set.add(answer + sameUnitOffset);
+  }
+  while (set.size < count) {
+    const delta = randInt(1, 15) * (randInt(0, 1) === 1 ? 1 : -1);
+    const candidate = answer + delta;
+    if (candidate !== answer) set.add(candidate);
+  }
+  return shuffle(Array.from(set).slice(0, count)).map(String);
+}
+
+/**
+ * 生成防脚本破解的多题型 Telegram 按钮验证题：
+ * 包含两位数乘加混合运算、中文数字运算、数组极值逻辑筛选、水果图形计数四大类，
+ * 彻底挫败针对单一 `num1 + num2` 正则匹配的群发广告脚本。
+ */
+function buildHumanChallenge() {
+  const kind = randInt(0, 3);
+
+  if (kind === 0) {
+    // 题型 1：两位数混合乘加/乘减运算
+    const a = randInt(6, 19);
+    const b = randInt(6, 19);
+    const c = randInt(10, 89);
+    const isSub = randInt(0, 1) === 1;
+    const answer = isSub ? a * b - c : a * b + c;
+    const options = buildNumericDistractors(answer, 4);
+    return {
+      prompt: `请计算：${a} × ${b} ${isSub ? '−' : '+'} ${c} = ?`,
+      options,
+      correctIndex: options.indexOf(String(answer)),
+      answerText: String(answer)
+    };
+  }
+
+  if (kind === 1) {
+    // 题型 2：中文数字混合运算（防阿拉伯数字正则提取）
+    const a = randInt(6, 16);
+    const b = randInt(3, 9);
+    const c = randInt(5, 25);
+    const isSub = randInt(0, 1) === 1;
+    const answer = isSub ? a * b - c : a * b + c;
+    const options = buildNumericDistractors(answer, 4);
+    return {
+      prompt: `请计算中文算式：${toChineseNumber(a)} × ${toChineseNumber(b)} ${isSub ? '减去' : '加上'} ${toChineseNumber(c)} 等于多少？`,
+      options,
+      correctIndex: options.indexOf(String(answer)),
+      answerText: String(answer)
+    };
+  }
+
+  if (kind === 2) {
+    // 题型 3：数字大小逻辑比对
+    const pool = new Set();
+    while (pool.size < 4) {
+      pool.add(randInt(15, 98));
+    }
+    const nums = Array.from(pool);
+    const findMax = randInt(0, 1) === 1;
+    const target = findMax ? Math.max(...nums) : Math.min(...nums);
+    const displayList = nums.join('、');
+    const options = shuffle(nums.map(String));
+    return {
+      prompt: `请在「${displayList}」这四个数中，选出【${findMax ? '最大' : '最小'}】的一个：`,
+      options,
+      correctIndex: options.indexOf(String(target)),
+      answerText: String(target)
+    };
+  }
+
+  // 题型 4：Emoji 图标分类计数
+  const targets = [
+    { icon: '🍎', name: '红苹果 🍎' },
+    { icon: '⭐', name: '星星 ⭐' },
+    { icon: '🍀', name: '四叶草 🍀' },
+    { icon: '💎', name: '钻石 💎' }
+  ];
+  const fillers = ['🍊', '🍋', '🍇', '🍉', '🎈', '🌙', '🔔'];
+  const chosen = targets[randInt(0, targets.length - 1)];
+  const targetCount = randInt(2, 5);
+  const totalLen = 8;
+  const seq = [];
+  for (let i = 0; i < targetCount; i++) seq.push(chosen.icon);
+  while (seq.length < totalLen) {
+    seq.push(fillers[randInt(0, fillers.length - 1)]);
+  }
+  shuffle(seq);
+  const optionNums = shuffle([2, 3, 4, 5]);
+  const options = optionNums.map((n) => `${n} 个`);
+  const answerText = `${targetCount} 个`;
+  return {
+    prompt: `请数一数下方共有几个${chosen.name}？\n${seq.join(' ')}`,
+    options,
+    correctIndex: options.indexOf(answerText),
+    answerText
+  };
+}
+
+// 生成无易混字符 (去除 0/O/1/I/L) 的图形验证码文本
+const CAPTCHA_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+
+function generateCaptchaCode(length = 5) {
+  let code = '';
+  for (let i = 0; i < length; i++) {
+    code += CAPTCHA_ALPHABET[randInt(0, CAPTCHA_ALPHABET.length - 1)];
+  }
+  return code;
+}
+
+// 纯原生生成带贝塞尔干扰线、噪点、字符旋转抖动的 SVG 矢量图形验证码（零外部依赖）
+function renderCaptchaSvg(code) {
+  const width = 240;
+  const height = 84;
+  const palette = ['#1d4ed8', '#0f766e', '#7c2d12', '#6d28d9', '#be123c', '#1e293b', '#0369a1'];
+  const parts = [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="验证码图片" style="border-radius:10px;border:1px solid #dbe2ea;background:#f8fafc;user-select:none">`,
+    `<rect width="100%" height="100%" fill="#f4f7fb"/>`
+  ];
+
+  // 背景斜向网格细线
+  for (let i = 0; i < 7; i++) {
+    const x1 = randInt(0, width);
+    const y1 = randInt(0, height);
+    const x2 = randInt(0, width);
+    const y2 = randInt(0, height);
+    parts.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#cbd5e1" stroke-width="1" opacity="0.65"/>`);
+  }
+
+  // 随机贝塞尔曲线干扰层
+  for (let i = 0; i < 5; i++) {
+    const color = palette[randInt(0, palette.length - 1)];
+    const d = `M ${randInt(0, 40)} ${randInt(8, height - 8)} C ${randInt(50, 110)} ${randInt(-10, height + 10)}, ${randInt(130, 190)} ${randInt(-10, height + 10)}, ${randInt(200, width)} ${randInt(8, height - 8)}`;
+    parts.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="${randInt(1, 2)}" opacity="0.42"/>`);
+  }
+
+  // 干扰噪点与伪字符浅色残影
+  for (let i = 0; i < 20; i++) {
+    const cx = randInt(6, width - 6);
+    const cy = randInt(6, height - 6);
+    const r = randInt(1, 3);
+    const color = palette[randInt(0, palette.length - 1)];
+    parts.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}" opacity="0.28"/>`);
+  }
+
+  // 渲染验证码主字符（独立旋转、上下位移、粗细描边变化）
+  const chars = Array.from(String(code));
+  const step = Math.floor((width - 36) / Math.max(chars.length, 1));
+  for (let i = 0; i < chars.length; i++) {
+    const ch = escapeHtml(chars[i]);
+    const x = 24 + i * step + randInt(-4, 4);
+    const y = 53 + randInt(-7, 7);
+    const angle = randInt(-25, 25);
+    const fontSize = randInt(30, 36);
+    const color = palette[randInt(0, palette.length - 1)];
+    const hollow = randInt(0, 3) === 0;
+    const styleAttr = hollow
+      ? `fill="none" stroke="${color}" stroke-width="1.8"`
+      : `fill="${color}" stroke="${color}" stroke-width="0.6"`;
+    parts.push(
+      `<text x="${x}" y="${y}" font-family="monospace,'Courier New',Consolas,sans-serif" font-size="${fontSize}" font-weight="bold" ${styleAttr} transform="rotate(${angle} ${x} ${y - 10})">${ch}</text>`
+    );
+  }
+
+  // 前景穿过字符的细干扰曲线
+  for (let i = 0; i < 2; i++) {
+    const color = palette[randInt(0, palette.length - 1)];
+    const d = `M ${randInt(5, 30)} ${randInt(15, height - 15)} Q ${randInt(90, 150)} ${randInt(5, height - 5)} ${randInt(210, width - 5)} ${randInt(15, height - 15)}`;
+    parts.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="1.4" opacity="0.5"/>`);
+  }
+
+  parts.push('</svg>');
+  return parts.join('');
+}
+
+function formatVerifyModeLabel(mode) {
+  if (mode === 'turnstile') return 'Cloudflare Turnstile 网页验证';
+  if (mode === 'image') return '内置 SVG 图形验证码';
+  return '多题型按钮验证';
+}
+
+function formatVerifyModeShort(mode) {
+  if (mode === 'turnstile') return 'Turnstile';
+  if (mode === 'image') return '图形验证码';
+  return '多题型按钮';
+}
+
+// ───────────────────────── Worker 入口导出 ─────────────────────────
 export default {
   async fetch(request, env, ctx) {
     let origin;
-    try { origin = new URL(request.url).origin; } catch (_) { return new Response('Bad Request', { status: 400 }); }
+    try {
+      origin = new URL(request.url).origin;
+    } catch (_) {
+      return new Response('Bad Request', { status: 400 });
+    }
     try {
       const bot = makeBot(env, ctx, origin);
       return await bot.handleRequest(request);
     } catch (error) {
-      console.error('Unhandled error:', (error && error.stack) || error);
+      console.error('Unhandled top-level error:', (error && error.stack) || error);
       return new Response('Internal Server Error', { status: 500 });
     }
   },
-  // 可选：在 wrangler.toml 配置 cron 触发器后，定时执行清理（话题过期删除等）
+
   async scheduled(event, env, ctx) {
     const bot = makeBot(env, ctx, null);
-    ctx.waitUntil(bot.maintenance(true).catch(e => console.error('scheduled error', e)));
+    const task = bot.maintenance(true).catch((err) => console.error('Scheduled maintenance error:', err));
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(task);
+    } else {
+      await task;
+    }
   }
 };
 
+// ───────────────────────── 核心机器人实例工厂 ─────────────────────────
 function makeBot(env, ctx, origin) {
-  const clean = v => (v == null ? null : String(v).trim() || null);
-  const BOT_TOKEN = clean(env.BOT_TOKEN_ENV);
-  const BOT_ID = BOT_TOKEN && /^\d+:\S+$/.test(BOT_TOKEN) ? BOT_TOKEN.split(':')[0] : null;
-  const GROUP_ID = clean(env.GROUP_ID_ENV);
-  const parsedMax = parseInt(env.MAX_MESSAGES_PER_MINUTE_ENV, 10);
-  const MAX_MESSAGES_PER_MINUTE = parsedMax > 0 ? parsedMax : 40;
-  const TURNSTILE_SITE_KEY = clean(env.TURNSTILE_SITE_KEY_ENV);
-  const TURNSTILE_SECRET = clean(env.TURNSTILE_SECRET_KEY_ENV);
-  const USE_TURNSTILE = !!(TURNSTILE_SITE_KEY && TURNSTILE_SECRET);
-  const ADMIN_KEY = clean(env.ADMIN_KEY_ENV);
-  const BASE_URL = (clean(env.BASE_URL_ENV) || '').replace(/\/+$/, '') || null;
-  const TOPIC_TTL_DAYS = parseFloat(env.TOPIC_TTL_DAYS_ENV) > 0 ? parseFloat(env.TOPIC_TTL_DAYS_ENV) : 0;
-  const D1 = env.D1;
-  const redact = s => {
-    let out = String(s || '');
-    for (const secret of [BOT_TOKEN, TURNSTILE_SECRET, ADMIN_KEY]) {
-      if (secret) out = out.split(secret).join('[REDACTED]');
+  const cleanEnv = (v) => (v == null ? null : String(v).trim() || null);
+
+  const BOT_TOKEN = cleanEnv(env?.BOT_TOKEN_ENV);
+  const BOT_ID = BOT_TOKEN && /^\d+:[A-Za-z0-9_-]+$/.test(BOT_TOKEN) ? BOT_TOKEN.split(':')[0] : null;
+  const GROUP_ID = cleanEnv(env?.GROUP_ID_ENV);
+
+  const parsedMaxPerMin = parseInt(env?.MAX_MESSAGES_PER_MINUTE_ENV, 10);
+  const MAX_MESSAGES_PER_MINUTE = parsedMaxPerMin > 0 ? parsedMaxPerMin : 40;
+
+  const TURNSTILE_SITE_KEY = cleanEnv(env?.TURNSTILE_SITE_KEY_ENV);
+  const TURNSTILE_SECRET = cleanEnv(env?.TURNSTILE_SECRET_KEY_ENV);
+  const HAS_TURNSTILE_KEYS = !!(TURNSTILE_SITE_KEY && TURNSTILE_SECRET);
+
+  const ENV_VERIFY_MODE_RAW = (cleanEnv(env?.VERIFY_MODE_ENV) || '').toLowerCase();
+  const CUSTOM_WEBHOOK_SECRET_RAW = cleanEnv(env?.WEBHOOK_SECRET_ENV);
+  const ADMIN_KEY = cleanEnv(env?.ADMIN_KEY_ENV);
+  const BASE_URL = (cleanEnv(env?.BASE_URL_ENV) || '').replace(/\/+$/, '') || null;
+  const CUSTOM_START_MSG = cleanEnv(env?.START_MESSAGE_ENV);
+  const CUSTOM_NOTIFICATION_MSG = cleanEnv(env?.NOTIFICATION_MESSAGE_ENV);
+  const DISABLE_UPDATE_CHECK = (cleanEnv(env?.DISABLE_UPDATE_CHECK_ENV) || '').toLowerCase() === 'true';
+
+  const parsedTtlDays = parseFloat(env?.TOPIC_TTL_DAYS_ENV);
+  const TOPIC_TTL_DAYS = parsedTtlDays > 0 ? parsedTtlDays : 0;
+
+  const D1 = env?.D1 || null;
+
+  // 敏感凭据全局脱敏：防止任何异常日志或响应泄露 Token / 密钥
+  function redact(input) {
+    let out = String(input ?? '');
+    const secrets = [BOT_TOKEN, TURNSTILE_SECRET, ADMIN_KEY, CUSTOM_WEBHOOK_SECRET_RAW];
+    for (const sec of secrets) {
+      if (sec && sec.length >= 4) {
+        out = out.split(sec).join('[REDACTED]');
+      }
     }
     return out;
-  };
-
-  function bg(promise) {
-    const p = Promise.resolve(promise).catch(e => console.error('background error:', redact((e && e.stack) || e)));
-    try { if (ctx && ctx.waitUntil) ctx.waitUntil(p); } catch (_) { /* ignore */ }
-    return p;
   }
 
-  // ───────────────────────── Telegram API ─────────────────────────
-  // 返回解析后的 JSON，永不抛异常：{ok:false, description} 表示失败。
-  // 发送类请求（可能产生副作用）只在 429 时重试，超时/网络错误不重试，避免重复发消息/重复建话题。
-  const NON_IDEMPOTENT = new Set(['sendMessage', 'copyMessage', 'createForumTopic', 'forwardMessage']);
-  async function tg(method, body, retries = 3) {
-    const idempotent = !NON_IDEMPOTENT.has(method);
-    let lastErr = 'unknown';
-    for (let i = 0; i < retries; i++) {
+  function bg(promise) {
+    const safePromise = Promise.resolve(promise).catch((err) => {
+      console.error('Background task error:', redact((err && err.stack) || err));
+    });
+    try {
+      if (ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(safePromise);
+      }
+    } catch (_) {
+      // 忽略非标准运行时的 waitUntil 异常
+    }
+    return safePromise;
+  }
+
+  // 计算 Webhook Secret Token：支持用户自定义 WEBHOOK_SECRET_ENV，否则由 BOT_TOKEN 派生确定性密钥
+  async function computeWebhookSecret() {
+    if (CUSTOM_WEBHOOK_SECRET_RAW) {
+      if (/^[A-Za-z0-9_-]{16,256}$/.test(CUSTOM_WEBHOOK_SECRET_RAW)) {
+        return CUSTOM_WEBHOOK_SECRET_RAW;
+      }
+      return (await sha256Hex(`${CUSTOM_WEBHOOK_SECRET_RAW}:ctt-custom-webhook`)).slice(0, 48);
+    }
+    return (await sha256Hex(`${BOT_TOKEN}:ctt-webhook`)).slice(0, 48);
+  }
+
+  // ───────────────────────── Telegram API 安全调用封装 ─────────────────────────
+  // 非幂等发送类方法仅在 429 限流时等待重试，网络超时/5xx 绝不盲目重发，杜绝重复建话题与重复发消息
+  const NON_IDEMPOTENT_METHODS = new Set(['sendMessage', 'copyMessage', 'createForumTopic', 'forwardMessage']);
+
+  async function tg(method, body = {}, retries = 3) {
+    const isIdempotent = !NON_IDEMPOTENT_METHODS.has(method);
+    let lastErrorMsg = 'unknown error';
+
+    for (let attempt = 0; attempt < retries; attempt++) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10000);
+      const timeoutId = setTimeout(() => controller.abort(), 10000);
       try {
         const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
           method: 'POST',
@@ -239,67 +657,169 @@ function makeBot(env, ctx, origin) {
           body: JSON.stringify(body || {}),
           signal: controller.signal
         });
+
         let data = null;
-        try { data = await res.json(); } catch (_) { /* 非 JSON */ }
-        if (res.status === 429) {
-          const wait = Math.min(Number(data?.parameters?.retry_after) || 2, 10);
-          lastErr = 'rate limited';
-          if (i < retries - 1) { await sleep(wait * 1000); continue; }
-          return data || { ok: false, description: 'rate limited' };
+        try {
+          data = await res.json();
+        } catch (_) {
+          data = null;
         }
-        if (res.status >= 500 && idempotent && i < retries - 1) {
-          lastErr = `HTTP ${res.status}`;
-          await sleep(500 * 2 ** i);
+
+        if (res.status === 429) {
+          const retryAfterHeader = Number(res.headers?.get?.('Retry-After'));
+          const retryAfterBody = Number(data?.parameters?.retry_after);
+          const waitSec = Math.min(Math.max(retryAfterBody || retryAfterHeader || 2, 1), 10);
+          lastErrorMsg = 'rate limited (429)';
+          if (attempt < retries - 1) {
+            await sleep(waitSec * 1000);
+            continue;
+          }
+          return data || { ok: false, error_code: 429, description: 'Too Many Requests: rate limited' };
+        }
+
+        if (res.status >= 500 && isIdempotent && attempt < retries - 1) {
+          lastErrorMsg = `HTTP ${res.status}`;
+          await sleep(400 * Math.pow(2, attempt));
           continue;
         }
-        if (data && !data.ok && data.description) data.description = redact(data.description);
-        return data || { ok: false, description: `HTTP ${res.status}` };
-      } catch (e) {
-        lastErr = redact((e && e.message) || String(e));
-        if (!idempotent || i === retries - 1) break;
-        await sleep(500 * 2 ** i);
+
+        if (data && typeof data === 'object') {
+          if (!data.ok && data.description) {
+            data.description = redact(data.description);
+          }
+          return data;
+        }
+        return { ok: false, error_code: res.status, description: `Telegram HTTP ${res.status}` };
+      } catch (err) {
+        lastErrorMsg = redact((err && err.message) || String(err));
+        if (!isIdempotent || attempt === retries - 1) {
+          break;
+        }
+        await sleep(400 * Math.pow(2, attempt));
       } finally {
-        clearTimeout(timer);
+        clearTimeout(timeoutId);
       }
     }
-    return { ok: false, description: redact(`request failed: ${lastErr}`) };
+
+    return { ok: false, description: redact(`request failed: ${lastErrorMsg}`) };
   }
 
-  const sendMessageToUser = (chatId, text, extra = {}) => tg('sendMessage', { chat_id: chatId, text, ...extra });
-  const sendMessageToTopic = (topicId, text, extra = {}) =>
-    tg('sendMessage', { chat_id: GROUP_ID, message_thread_id: Number(topicId), text, ...extra });
+  function sendMessageToUser(chatId, textBody, extra = {}) {
+    return tg('sendMessage', { chat_id: chatId, text: textBody, ...extra });
+  }
+
+  function sendMessageToTopic(topicId, textBody, extra = {}) {
+    return tg('sendMessage', {
+      chat_id: GROUP_ID,
+      message_thread_id: Number(topicId),
+      text: textBody,
+      ...extra
+    });
+  }
+
   async function deleteMessage(chatId, messageId) {
-    if (!messageId) return;
+    if (!chatId || !messageId) return;
     await tg('deleteMessage', { chat_id: chatId, message_id: Number(messageId) }, 1);
   }
-  async function answerCb(id, text, alert = false) {
-    await tg('answerCallbackQuery', { callback_query_id: id, ...(text ? { text, show_alert: alert } : {}) }, 1);
+
+  async function answerCb(callbackQueryId, textBody, showAlert = false) {
+    if (!callbackQueryId) return;
+    const payload = { callback_query_id: callbackQueryId };
+    if (textBody) {
+      payload.text = sliceCodePoints(textBody, 180);
+      payload.show_alert = !!showAlert;
+    }
+    await tg('answerCallbackQuery', payload, 1);
   }
 
-  // ───────────────────────── 数据库 ─────────────────────────
+  // ───────────────────────── 远程 Raw 文本拉取与降级兜底 (兼容 1.x start.md / notification.md) ─────────────────────────
+  async function fetchRemoteTextSafe(url, fallbackText) {
+    const cached = rawContentCache.get(url);
+    if (cached !== undefined) return cached;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': `CFTeleTrans/${VERSION}` },
+        signal: controller.signal
+      });
+      if (res.ok) {
+        const raw = await res.text();
+        const cleaned = sliceCodePoints(
+          String(raw || '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim(),
+          1500
+        );
+        if (cleaned) {
+          rawContentCache.set(url, cleaned, RAW_CACHE_TTL_MS);
+          return cleaned;
+        }
+      }
+    } catch (_) {
+      // GitHub Raw 超时或不可达时静默降级为内置文本，绝不影响业务功能
+    } finally {
+      clearTimeout(timer);
+    }
+
+    rawContentCache.set(url, fallbackText, 5 * 60 * 1000);
+    return fallbackText;
+  }
+
+  async function getVerificationSuccessHeader() {
+    const rawEnabled = (await getSetting('user_raw_enabled')) === 'true';
+    if (!rawEnabled) return '';
+    if (CUSTOM_START_MSG) return CUSTOM_START_MSG;
+    return await fetchRemoteTextSafe(RAW_START_URL, DEFAULT_START_TEXT);
+  }
+
+  async function getNotificationContent() {
+    if (CUSTOM_NOTIFICATION_MSG) return CUSTOM_NOTIFICATION_MSG;
+    const rawEnabled = (await getSetting('user_raw_enabled')) !== 'false';
+    if (!rawEnabled) return DEFAULT_NOTIFICATION_TEXT;
+    return await fetchRemoteTextSafe(RAW_NOTIFICATION_URL, DEFAULT_NOTIFICATION_TEXT);
+  }
+
+  // ───────────────────────── D1 数据库初始化、自愈与原子操作 (100% 标准位置参数 ?) ─────────────────────────
   async function ensureSchema(force = false) {
     if (!force) {
       try {
-        const rows = await D1.prepare(`SELECT key, value FROM settings WHERE key IN ('schema_version', 'last_maintenance')`).all();
-        const map = Object.fromEntries((rows.results || []).map(r => [r.key, r.value]));
-        if (map.last_maintenance) lastMaintenance = Math.max(lastMaintenance, Number(map.last_maintenance) || 0);
-        if (map.schema_version === SCHEMA_VERSION) return;           // 已是最新结构，跳过
-      } catch (_) { /* settings 表还不存在 → 走完整流程 */ }
+        const rows = await D1.prepare(
+          `SELECT key, value FROM settings WHERE key IN ('schema_version', 'last_maintenance')`
+        ).all();
+        const map = Object.fromEntries((rows.results || []).map((r) => [r.key, r.value]));
+        if (map.last_maintenance) {
+          lastMaintenanceMs = Math.max(lastMaintenanceMs, Number(map.last_maintenance) || 0);
+        }
+        if (map.schema_version === SCHEMA_VERSION) {
+          return;
+        }
+      } catch (_) {
+        // settings 表尚未创建，进入完整建表补列流程
+      }
     }
-    for (const [table, cols] of Object.entries(SCHEMA)) {
-      const def = Object.entries(cols).map(([n, d]) => `${n} ${d}`).join(', ');
-      await D1.prepare(`CREATE TABLE IF NOT EXISTS ${table} (${def})`).run();
-      const info = await D1.prepare(`PRAGMA table_info(${table})`).all();
-      const have = new Set((info.results || []).map(c => c.name));
-      for (const [n, d] of Object.entries(cols)) {
-        if (have.has(n)) continue;
+
+    for (const [tableName, columns] of Object.entries(SCHEMA)) {
+      const colDefs = Object.entries(columns)
+        .map(([colName, colType]) => `${colName} ${colType}`)
+        .join(', ');
+      await D1.prepare(`CREATE TABLE IF NOT EXISTS ${tableName} (${colDefs})`).run();
+
+      const info = await D1.prepare(`PRAGMA table_info(${tableName})`).all();
+      const existingCols = new Set((info.results || []).map((col) => col.name));
+
+      for (const [colName, colType] of Object.entries(columns)) {
+        if (existingCols.has(colName)) continue;
+        const alterType = colType.replace(/\bPRIMARY\s+KEY\b/gi, '').trim();
         try {
-          await D1.prepare(`ALTER TABLE ${table} ADD COLUMN ${n} ${d.replace(/PRIMARY KEY/i, '')}`).run();
-        } catch (e) {
-          if (!/duplicate column/i.test((e && e.message) || '')) throw e; // 并发初始化时另一个实例已补列
+          await D1.prepare(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${alterType}`).run();
+        } catch (err) {
+          if (!/duplicate column/i.test((err && err.message) || '')) {
+            throw err;
+          }
         }
       }
     }
+
     const initTs = nowMs();
     await D1.batch([
       D1.prepare(`INSERT OR IGNORE INTO settings (key, value) VALUES ('verification_enabled', 'true')`),
@@ -307,732 +827,333 @@ function makeBot(env, ctx, origin) {
       D1.prepare(`INSERT OR IGNORE INTO settings (key, value) VALUES ('last_maintenance', ?)`).bind(String(initTs)),
       D1.prepare(`CREATE INDEX IF NOT EXISTS idx_topic_mappings_topic ON chat_topic_mappings (topic_id)`),
       D1.prepare(`CREATE INDEX IF NOT EXISTS idx_processed_updates_created ON processed_updates (created_at)`),
+      D1.prepare(`CREATE INDEX IF NOT EXISTS idx_user_states_verify_token ON user_states (verify_token)`),
       D1.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', ?)`).bind(SCHEMA_VERSION)
     ]);
-    lastMaintenance = Math.max(lastMaintenance, initTs);
+    lastMaintenanceMs = Math.max(lastMaintenanceMs, initTs);
   }
+
   function ensureSchemaOnce() {
-    if (!schemaPromise) {
-      const force = forceSchema;
-      schemaPromise = ensureSchema(force).then(() => { if (force) forceSchema = false; }).catch(e => { schemaPromise = null; throw e; });
+    if (!schemaInitPromise) {
+      const shouldForce = forceSchemaRepair;
+      schemaInitPromise = ensureSchema(shouldForce)
+        .then(() => {
+          if (shouldForce) forceSchemaRepair = false;
+        })
+        .catch((err) => {
+          schemaInitPromise = null;
+          throw err;
+        });
     }
-    return schemaPromise;
+    return schemaInitPromise;
   }
 
   async function getSetting(key) {
-    const r = await D1.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
-    return r ? r.value : null;
+    const row = await D1.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
+    return row ? row.value : null;
   }
+
   async function setSetting(key, value) {
-    await D1.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').bind(key, value).run();
-    if (key === 'verification_enabled' && value === 'false') {
-      // 关闭验证码时仅清理进行中的验证题，不把未验证/未解锁用户提权为已验证
+    await D1.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').bind(key, String(value)).run();
+    if (key === 'verification_enabled' && String(value) === 'false') {
+      // 关闭验证码时仅清理进行中的验证题，不将未验证用户提权为已验证（防止重开验证码后被绕过）
       await D1.prepare(
-        `UPDATE user_states SET is_verifying = 0, verification_code = NULL, code_expiry = NULL, verify_token = NULL
-         WHERE is_verifying = 1`
+        `UPDATE user_states
+         SET is_verifying = 0, verification_code = NULL, code_expiry = NULL, verify_token = NULL
+         WHERE is_verifying IN (1, '1', 'true', 'TRUE')`
       ).run();
     }
   }
 
+  // 解析当前生效的验证模式：优先读取后台 /admin 面板设置，其次读取环境变量 VERIFY_MODE_ENV，最后自动判断 Turnstile 或按钮验证
+  async function getEffectiveVerifyMode() {
+    const dbMode = (await getSetting('verify_mode') || '').toLowerCase();
+    const candidate = dbMode || ENV_VERIFY_MODE_RAW || (HAS_TURNSTILE_KEYS ? 'turnstile' : 'button');
+    if (candidate === 'turnstile') {
+      return HAS_TURNSTILE_KEYS ? 'turnstile' : 'button';
+    }
+    if (candidate === 'image') {
+      const webBase = BASE_URL || origin;
+      return webBase && webBase.startsWith('https://') ? 'image' : 'button';
+    }
+    return 'button';
+  }
+
   async function getState(chatId) {
     const res = await D1.batch([
-      D1.prepare(`INSERT OR IGNORE INTO user_states (chat_id, is_blocked, is_verified, is_first_verification, is_verifying) VALUES (?, 0, 0, 1, 0)`).bind(chatId),
+      D1.prepare(
+        `INSERT OR IGNORE INTO user_states (chat_id, is_blocked, is_verified, is_first_verification, is_verifying, verify_attempts)
+         VALUES (?, 0, 0, 1, 0, 0)`
+      ).bind(chatId),
       D1.prepare('SELECT * FROM user_states WHERE chat_id = ?').bind(chatId)
     ]);
-    return res[1].results[0];
+    return res[1]?.results?.[0] || {
+      chat_id: chatId,
+      is_blocked: 0,
+      is_verified: 0,
+      is_first_verification: 1,
+      is_verifying: 0,
+      verify_attempts: 0
+    };
   }
 
-  // 单条 SQL 原子计数，无"读-改-写"竞态
+  // D1 事务内原子消息频率计数（纯标准位置参数 ?，无读-改-写竞态，兼容全部 SQLite/D1 版本）
   async function bumpMessageRate(chatId) {
-    const r = await D1.prepare(
-      `INSERT INTO message_rates (chat_id, message_count, window_start) VALUES (?1, 1, ?2)
-       ON CONFLICT(chat_id) DO UPDATE SET
-         message_count = CASE WHEN window_start IS NULL OR ?2 - window_start > 60000 THEN 1 ELSE COALESCE(message_count, 0) + 1 END,
-         window_start  = CASE WHEN window_start IS NULL OR ?2 - window_start > 60000 THEN ?2 ELSE window_start END
-       RETURNING message_count`
-    ).bind(chatId, nowMs()).first();
-    return r.message_count;
-  }
-  async function bumpStartRate(chatId) {
-    const r = await D1.prepare(
-      `INSERT INTO message_rates (chat_id, start_count, start_window_start) VALUES (?1, 1, ?2)
-       ON CONFLICT(chat_id) DO UPDATE SET
-         start_count = CASE WHEN start_window_start IS NULL OR ?2 - start_window_start > ?3 THEN 1 ELSE COALESCE(start_count, 0) + 1 END,
-         start_window_start = CASE WHEN start_window_start IS NULL OR ?2 - start_window_start > ?3 THEN ?2 ELSE start_window_start END
-       RETURNING start_count`
-    ).bind(chatId, nowMs(), START_RATE_WINDOW).first();
-    return r.start_count;
-  }
-
-  // 基于 D1 的互斥锁：单条 upsert 语句原子抢锁，带过期时间防死锁，带 owner 防误释放
-  async function acquireLock(name, owner, ttlMs) {
-    const t = nowMs();
-    const r = await D1.prepare(
-      `INSERT INTO locks (name, owner, expires_at) VALUES (?1, ?2, ?3)
-       ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at WHERE locks.expires_at < ?4`
-    ).bind(name, owner, t + ttlMs, t).run();
-    return r.meta.changes === 1;
-  }
-  async function releaseLock(name, owner) {
-    await D1.prepare('DELETE FROM locks WHERE name = ? AND owner = ?').bind(name, owner).run();
-  }
-
-  // ───────────────────────── 维护任务 ─────────────────────────
-  async function maintenance(force = false) {
-    const t = nowMs();
-    if (!force && t - lastMaintenance < 3600 * 1000) return;
-    lastMaintenance = t;
-    await ensureSchemaOnce();
-    await D1.batch([
-      D1.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('last_maintenance', ?)").bind(String(t)),
-      D1.prepare('DELETE FROM processed_updates WHERE created_at < ?').bind(nowSec() - 2 * 86400),
-      D1.prepare('DELETE FROM locks WHERE expires_at < ?').bind(t),
-      D1.prepare(`UPDATE user_states SET verification_code = NULL, code_expiry = NULL, verify_token = NULL, is_verifying = 0
-                  WHERE code_expiry IS NOT NULL AND code_expiry < ?`).bind(nowSec())
+    const now = nowMs();
+    const res = await D1.batch([
+      D1.prepare(
+        `INSERT INTO message_rates (chat_id, message_count, window_start)
+         VALUES (?, 1, ?)
+         ON CONFLICT(chat_id) DO UPDATE SET
+           message_count = CASE
+             WHEN window_start IS NULL OR (? - window_start) > ? THEN 1
+             ELSE COALESCE(message_count, 0) + 1
+           END,
+           window_start = CASE
+             WHEN window_start IS NULL OR (? - window_start) > ? THEN ?
+             ELSE window_start
+           END`
+      ).bind(chatId, now, now, RATE_WINDOW_MS, now, RATE_WINDOW_MS, now),
+      D1.prepare('SELECT message_count FROM message_rates WHERE chat_id = ?').bind(chatId)
     ]);
-    await cleanupInactiveTopics(10);
+    return Number(res[1]?.results?.[0]?.message_count) || 1;
   }
 
-  // 话题长期无消息则删除（需配置 TOPIC_TTL_DAYS_ENV）。用户再次发消息时会自动重建。
-  async function cleanupInactiveTopics(limit) {
-    if (!TOPIC_TTL_DAYS) return;
-    await D1.prepare('UPDATE chat_topic_mappings SET last_active = ? WHERE last_active IS NULL').bind(nowSec()).run();
-    const cutoff = nowSec() - Math.floor(TOPIC_TTL_DAYS * 86400);
-    const rows = await D1.prepare('SELECT chat_id, topic_id FROM chat_topic_mappings WHERE last_active < ? LIMIT ?').bind(cutoff, limit).all();
-    for (const row of rows.results || []) {
-      // 先删映射(带 last_active 条件，防止与用户新消息竞争)，成功后再删话题
-      const del = await D1.prepare('DELETE FROM chat_topic_mappings WHERE chat_id = ? AND topic_id = ? AND last_active < ?')
-        .bind(row.chat_id, row.topic_id, cutoff).run();
-      if (del.meta.changes !== 1) continue;
-      const r = await tg('deleteForumTopic', { chat_id: GROUP_ID, message_thread_id: Number(row.topic_id) });
-      if (!r.ok) console.error('deleteForumTopic failed:', row.topic_id, r.description);
+  // D1 事务内原子 /start 频率计数
+  async function bumpStartRate(chatId) {
+    const now = nowMs();
+    const res = await D1.batch([
+      D1.prepare(
+        `INSERT INTO message_rates (chat_id, start_count, start_window_start)
+         VALUES (?, 1, ?)
+         ON CONFLICT(chat_id) DO UPDATE SET
+           start_count = CASE
+             WHEN start_window_start IS NULL OR (? - start_window_start) > ? THEN 1
+             ELSE COALESCE(start_count, 0) + 1
+           END,
+           start_window_start = CASE
+             WHEN start_window_start IS NULL OR (? - start_window_start) > ? THEN ?
+             ELSE start_window_start
+           END`
+      ).bind(chatId, now, now, START_RATE_WINDOW_MS, now, START_RATE_WINDOW_MS, now),
+      D1.prepare('SELECT start_count FROM message_rates WHERE chat_id = ?').bind(chatId)
+    ]);
+    return Number(res[1]?.results?.[0]?.start_count) || 1;
+  }
+
+  // 基于 D1 的跨实例分布式互斥锁（带 TTL 防死锁、带 owner 防误删）
+  async function acquireLock(lockName, owner, ttlMs) {
+    const now = nowMs();
+    const expiresAt = now + ttlMs;
+    const res = await D1.prepare(
+      `INSERT INTO locks (name, owner, expires_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(name) DO UPDATE SET
+         owner = excluded.owner,
+         expires_at = excluded.expires_at
+       WHERE locks.expires_at < ?`
+    ).bind(lockName, owner, expiresAt, now).run();
+    return (res?.meta?.changes || 0) === 1;
+  }
+
+  async function releaseLock(lockName, owner) {
+    try {
+      await D1.prepare('DELETE FROM locks WHERE name = ? AND owner = ?').bind(lockName, owner).run();
+    } catch (_) {
+      // 锁设有 TTL 自动过期兜底，释放异常不阻塞业务
     }
   }
 
-  // ───────────────────────── Webhook ─────────────────────────
+  // ───────────────────────── 定期维护与不活跃话题自动清理 (Issue #3) ─────────────────────────
+  async function maintenance(force = false) {
+    if (!D1 || !BOT_TOKEN || !GROUP_ID) return;
+    const now = nowMs();
+    if (!force && now - lastMaintenanceMs < MAINTENANCE_INTERVAL_MS) return;
+    lastMaintenanceMs = now;
+
+    await ensureSchemaOnce();
+    const sec = nowSec();
+    await D1.batch([
+      D1.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('last_maintenance', ?)").bind(String(now)),
+      D1.prepare('DELETE FROM processed_updates WHERE created_at < ?').bind(sec - 2 * 86400),
+      D1.prepare('DELETE FROM locks WHERE expires_at < ?').bind(now),
+      D1.prepare(
+        `UPDATE user_states
+         SET verification_code = NULL, code_expiry = NULL, verify_token = NULL, is_verifying = 0
+         WHERE code_expiry IS NOT NULL AND code_expiry < ?`
+      ).bind(sec)
+    ]);
+
+    await cleanupInactiveTopics(10);
+  }
+
+  async function cleanupInactiveTopics(batchLimit) {
+    if (!TOPIC_TTL_DAYS) return;
+    const sec = nowSec();
+    await D1.prepare('UPDATE chat_topic_mappings SET last_active = ? WHERE last_active IS NULL').bind(sec).run();
+
+    const cutoff = sec - Math.floor(TOPIC_TTL_DAYS * 86400);
+    const expiredRows = await D1.prepare(
+      'SELECT chat_id, topic_id FROM chat_topic_mappings WHERE last_active < ? LIMIT ?'
+    ).bind(cutoff, batchLimit).all();
+
+    for (const row of expiredRows.results || []) {
+      const del = await D1.prepare(
+        'DELETE FROM chat_topic_mappings WHERE chat_id = ? AND topic_id = ? AND last_active < ?'
+      ).bind(row.chat_id, row.topic_id, cutoff).run();
+      if ((del?.meta?.changes || 0) !== 1) continue;
+
+      const res = await tg('deleteForumTopic', {
+        chat_id: GROUP_ID,
+        message_thread_id: Number(row.topic_id)
+      });
+      if (!res.ok) {
+        console.error('deleteForumTopic failed:', row.topic_id, res.description);
+      }
+    }
+  }
+
+  // ───────────────────────── Webhook 注册、域名防劫持与群组部署自检 ─────────────────────────
   let webhookSecret = null;
-  async function registerWebhook(targetOrigin = BASE_URL || origin) {
-    return tg('setWebhook', {
+
+  async function resolveBestWebhookOrigin(request) {
+    if (BASE_URL) return BASE_URL;
+    let existingOrigin = null;
+    const info = await tg('getWebhookInfo', {}, 1);
+    if (info.ok) {
+      existingOrigin = extractWebhookOrigin(info.result?.url);
+    }
+    if (request && isEphemeralPreviewOrigin(origin, request)) {
+      return existingOrigin;
+    }
+    return domainRank(existingOrigin) > domainRank(origin) ? existingOrigin : origin;
+  }
+
+  async function registerWebhook(targetOrigin) {
+    if (!webhookSecret) webhookSecret = await computeWebhookSecret();
+    const res = await tg('setWebhook', {
       url: `${targetOrigin}/webhook`,
       secret_token: webhookSecret,
       allowed_updates: ['message', 'callback_query'],
       max_connections: 40
     });
+    return res;
   }
-  function ensureWebhookOnce(targetOrigin = BASE_URL || origin) {
-    const key = `${targetOrigin}|${webhookSecret}`;
-    if (webhookInit.key !== key) {
-      webhookInit = {
-        key,
-        promise: registerWebhook(targetOrigin).then(r => {
-          if (!r.ok) { webhookInit = { key: null, promise: null }; console.error('setWebhook failed:', r.description); }
-          return r;
+
+  function ensureWebhookOnce(targetOrigin) {
+    const cacheKey = `${targetOrigin}|${webhookSecret}`;
+    if (webhookSetupState.key !== cacheKey || !webhookSetupState.promise) {
+      webhookSetupState = {
+        key: cacheKey,
+        promise: registerWebhook(targetOrigin).then((res) => {
+          if (!res.ok) {
+            webhookSetupState = { key: null, promise: null };
+            console.error('setWebhook failed:', res.description);
+          }
+          return res;
         })
       };
     }
-    return webhookInit.promise;
+    return webhookSetupState.promise;
   }
 
-  // 部署自检：群组是否开启话题、是否为私密群、机器人是否在群里且有管理话题的权限（常见部署问题）
   async function diagnoseGroup() {
     const chat = await tg('getChat', { chat_id: GROUP_ID }, 1);
     if (!chat.ok) {
-      const hint = !GROUP_ID.startsWith('-100') ? '（超级群组 ID 通常以 -100 开头）' : '';
-      return `无法访问群组 (${redact(chat.description)})。请检查 GROUP_ID_ENV 是否正确${hint}、机器人是否已加入该群`;
+      const prefixHint = !GROUP_ID.startsWith('-100') ? '（超级群组 ID 通常以 -100 开头）' : '';
+      return `无法访问群组 (${redact(chat.description)})。请检查 GROUP_ID_ENV 是否正确${prefixHint}、机器人是否已拉入该群`;
     }
-    const problems = [];
-    if (!chat.result.is_forum) problems.push('群组未开启「话题」功能');
-    if (chat.result.username) problems.push('群组当前为公开群，任何人都能查看私聊记录，请改为私密群组');
+    const issues = [];
+    if (!chat.result?.is_forum) {
+      issues.push('群组未开启「话题」功能');
+    }
+    if (chat.result?.username) {
+      issues.push('群组当前为公开群，外人可查看私聊转发记录，请务必改为私密群组');
+    }
     const me = await tg('getChatMember', { chat_id: GROUP_ID, user_id: Number(BOT_ID) }, 1);
-    if (!me.ok) problems.push(`无法获取机器人身份 (${redact(me.description)})`);
-    else if (me.result.status !== 'administrator' && me.result.status !== 'creator') problems.push('机器人不是群管理员');
-    else if (me.result.status === 'administrator' && me.result.can_manage_topics === false) problems.push('机器人缺少「管理话题」权限');
-    return problems.length ? '有问题 - ' + problems.join('；') : '正常';
+    if (!me.ok) {
+      issues.push(`无法读取机器人群成员权限 (${redact(me.description)})`);
+    } else if (me.result?.status !== 'administrator' && me.result?.status !== 'creator') {
+      issues.push('机器人不是群管理员');
+    } else if (me.result?.status === 'administrator' && me.result?.can_manage_topics === false) {
+      issues.push('机器人缺少「管理话题」管理员权限');
+    }
+    return issues.length > 0 ? '有问题 - ' + issues.join('；') : '正常';
   }
 
-  // 检查 GitHub 上的最新 Release，仅在首页显示提示（只读、缓存 6 小时、失败静默）。可用 DISABLE_UPDATE_CHECK_ENV=true 关闭。
   async function checkUpdate() {
-    if (String(clean(env.DISABLE_UPDATE_CHECK_ENV) || '').toLowerCase() === 'true') return '';
-    if (updateCache.exp > nowMs()) return updateCache.text;
-    let out = '';
+    if (DISABLE_UPDATE_CHECK) return '';
+    if (updateCheckCache.exp > nowMs()) return updateCheckCache.text;
+
+    let notice = '';
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
+    const timer = setTimeout(() => controller.abort(), 2500);
     try {
       const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
-        headers: { 'User-Agent': 'CFTeleTrans', Accept: 'application/vnd.github+json' },
+        headers: {
+          'User-Agent': 'CFTeleTrans',
+          Accept: 'application/vnd.github+json'
+        },
         signal: controller.signal
       });
       if (res.ok) {
-        const tag = String((await res.json()).tag_name || '').replace(/^v/i, '');
+        const payload = await res.json();
+        const tag = String(payload?.tag_name || '').replace(/^v/i, '');
         if (/^\d+(\.\d+){0,3}$/.test(tag)) {
-          out = compareVersions(tag, VERSION) > 0
-            ? `⚠️ 发现新版本 v${tag}（当前 v${VERSION}），请前往 https://github.com/${GITHUB_REPO}/releases 更新\n`
+          notice = compareVersions(tag, VERSION) > 0
+            ? `⚠️ 发现新版本 v${tag}（当前 v${VERSION}），请前往 ${REPO_URL}/releases 更新\n`
             : '版本：已是最新\n';
         }
       }
-    } catch (_) { /* 网络错误忽略 */ } finally {
+    } catch (_) {
+      // GitHub API 限流或网络异常时静默跳过
+    } finally {
       clearTimeout(timer);
     }
-    updateCache = { exp: nowMs() + (out ? 6 : 1) * 3600 * 1000, text: out };
-    return out;
+
+    updateCheckCache = {
+      exp: nowMs() + (notice ? 6 : 1) * 3600 * 1000,
+      text: notice
+    };
+    return notice;
   }
 
-  function adminKeyOk(url) {
-    return !!ADMIN_KEY && timingSafeEqual(url.searchParams.get('key') || '', ADMIN_KEY);
-  }
-
-  const text = (body, status = 200) => new Response(body, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-
-  async function handleRequest(request) {
-    const url = new URL(request.url);
-
-    if (url.pathname === '/') {
-      const missing = [];
-      if (!D1) missing.push('D1 (数据库绑定，变量名必须是 D1)');
-      if (!BOT_TOKEN) missing.push('BOT_TOKEN_ENV');
-      else if (!BOT_ID) missing.push('BOT_TOKEN_ENV (格式不正确)');
-      if (!GROUP_ID) missing.push('GROUP_ID_ENV');
-      if (missing.length) return text(`CTT 配置不完整，缺少或无效：\n- ${missing.join('\n- ')}\n`, 500);
-      try {
-        const cfgKey = `${BOT_TOKEN}|${GROUP_ID}|${USE_TURNSTILE}|${TOPIC_TTL_DAYS}|${BASE_URL || origin}`;
-        if (homeCache.key === cfgKey && homeCache.exp > nowMs() && homeCache.body) return text(homeCache.body, homeCache.status);
-        await ensureSchemaOnce();
-        webhookSecret = (await sha256Hex(`${BOT_TOKEN}:ctt-webhook`)).slice(0, 48);
-        let targetOrigin = BASE_URL;
-        if (!targetOrigin) {
-          const info = await tg('getWebhookInfo', {}, 1);
-          const ex = info.ok ? extractWebhookOrigin(info.result?.url) : null;
-          targetOrigin = domainRank(ex) > domainRank(origin) ? ex : origin;
-        }
-        let r, webhookLine;
-        if (!targetOrigin || !targetOrigin.startsWith('https://')) {
-          r = { ok: false };
-          webhookLine = '未自动设置（当前为 HTTP，部署到 HTTPS 域名后访问即可）';
-        } else {
-          r = await ensureWebhookOnce(targetOrigin);
-          webhookLine = r.ok ? '已设置' : `设置失败 - ${redact(r.description)}`;
-        }
-        const group = await diagnoseGroup();
-        const update = await checkUpdate();
-        const body = `CTT v${VERSION} 运行中。\n数据库：正常\nWebhook：${webhookLine}\n群组：${group}\n验证方式：${USE_TURNSTILE ? 'Turnstile' : '数学题（建议配置 Turnstile）'}\n话题自动清理：${TOPIC_TTL_DAYS ? TOPIC_TTL_DAYS + ' 天' : '未开启'}\n${update}`;
-        homeCache = { key: cfgKey, exp: nowMs() + (r.ok && group === '正常' ? 30000 : 2000), body, status: 200 };
-        return text(body);
-      } catch (e) {
-        console.error('init error:', redact((e && e.stack) || e));
-        return text(`初始化失败：${redact((e && e.message) || e)}\n`, 500);
+  // ───────────────────────── HTTP 响应构造与路由分发 ─────────────────────────
+  function textResponse(body, status = 200) {
+    return new Response(body, {
+      status,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff'
       }
-    }
-
-    if (!D1) return text('Server configuration error: D1 database is not bound', 500);
-    if (!BOT_TOKEN || !BOT_ID || !GROUP_ID) return text('Server configuration error: Missing required environment variables', 500);
-
-    webhookSecret = (await sha256Hex(`${BOT_TOKEN}:ctt-webhook`)).slice(0, 48);
-
-    if (url.pathname === '/webhook') {
-      if (request.method !== 'POST') return text('Method Not Allowed', 405);
-      if (!timingSafeEqual(request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '', webhookSecret)) {
-        // 仅当 Telegram 上已存在旧版遗留 webhook 时才限频补注册密钥；若未设置或已通过 /unRegisterWebhook 移除则不自动注册
-        if (nowMs() - lastWebhookFix > 5 * 60 * 1000) {
-          lastWebhookFix = nowMs();
-          bg((async () => {
-            const info = await tg('getWebhookInfo', {}, 1);
-            const currentUrl = info.ok ? String(info.result?.url || '').trim() : '';
-            if (!currentUrl) return;
-            const ex = extractWebhookOrigin(currentUrl);
-            const target = BASE_URL || ex || origin;
-            if (target && target.startsWith('https://')) await registerWebhook(target);
-          })());
-        }
-        return text('Forbidden', 403);
-      }
-      await ensureSchemaOnce();
-      let update;
-      try { update = await request.json(); } catch (_) { return text('Bad Request', 400); }
-      if (!update || typeof update !== 'object' || Array.isArray(update)) return text('Bad Request', 400);
-      // 业务出错也返回 200，避免 Telegram 无限重试造成重复消息
-      try {
-        await handleUpdate(update);
-      } catch (e) {
-        console.error('handleUpdate error:', redact((e && e.stack) || e));
-        if (/no such (table|column)/i.test((e && e.message) || '')) {
-          schemaPromise = null;
-          forceSchema = true;
-          bg(ensureSchemaOnce());
-        }
-        const chat = update?.message?.chat;
-        if (chat && chat.type === 'private') {
-          bg(sendMessageToUser(String(chat.id), '处理消息时出现内部错误，请稍后重试。'));
-        }
-        if (update?.callback_query?.id) {
-          bg(answerCb(update.callback_query.id, '处理失败，请稍后重试', true));
-        }
-      }
-      bg(maintenance());
-      return text('OK');
-    }
-
-    if (url.pathname === '/verify') {
-      if (!USE_TURNSTILE) return text('Not Found', 404);
-      if (!['GET', 'HEAD', 'POST'].includes(request.method)) return text('Method Not Allowed', 405);
-      await ensureSchemaOnce();
-      return request.method === 'POST' ? await handleTurnstilePost(request) : await handleTurnstilePage(url);
-    }
-
-    if (['/registerWebhook', '/unRegisterWebhook', '/checkTables'].includes(url.pathname)) {
-      if (!adminKeyOk(url)) return text('Not Found', 404);
-      if (url.pathname === '/registerWebhook') {
-        const r = await registerWebhook(BASE_URL || origin);
-        return text(r.ok ? 'Webhook set successfully' : JSON.stringify(r, null, 2));
-      }
-      if (url.pathname === '/unRegisterWebhook') {
-        const r = await tg('deleteWebhook', {});
-        webhookInit = { key: null, promise: null };
-        return text(r.ok ? 'Webhook removed' : JSON.stringify(r, null, 2));
-      }
-      await ensureSchema(true);
-      return text('Database tables checked and repaired');
-    }
-    return text('Not Found', 404);
+    });
   }
 
-  // ───────────────────────── Update 分发 ─────────────────────────
-  async function handleUpdate(update) {
-    // 幂等：Telegram 重投/并发投递同一个 update 只处理一次（跨 isolate 有效）
-    if (typeof update.update_id === 'number') {
-      const r = await D1.prepare('INSERT OR IGNORE INTO processed_updates (update_id, created_at) VALUES (?, ?)')
-        .bind(update.update_id, nowSec()).run();
-      if (r.meta.changes === 0) return;
-    }
-    if (update.message) await onMessage(update.message);
-    else if (update.callback_query) await onCallbackQuery(update.callback_query);
-  }
+  function htmlCardResponse(title, innerHtml, status = 200) {
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(title)}</title>
+<style>
+  *{box-sizing:border-box}
+  body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:16px;background:#f1f5f9;color:#0f172a}
+  .card{background:#fff;padding:28px 24px;border-radius:16px;box-shadow:0 4px 20px rgba(15,23,42,.08);text-align:center;width:100%;max-width:440px}
+  h2,h3{margin:0 0 12px;font-weight:700;color:#0f172a}
+  p{margin:8px 0;line-height:1.6;color:#475569;font-size:15px}
+  .input-box{width:100%;max-width:240px;padding:11px 14px;margin-top:12px;font-size:20px;font-weight:700;letter-spacing:4px;text-align:center;text-transform:uppercase;border:2px solid #cbd5e1;border-radius:10px;outline:none;transition:border-color .15s}
+  .input-box:focus{border-color:#2563eb}
+  button,.btn{display:inline-block;margin-top:16px;padding:11px 28px;border:0;border-radius:10px;background:#2563eb;color:#fff;font-size:15px;font-weight:600;cursor:pointer;text-decoration:none;transition:background .15s}
+  button:hover,.btn:hover{background:#1d4ed8}
+  .btn-danger{background:#dc2626}
+  .btn-danger:hover{background:#b91c1c}
+  .sub-link{display:inline-block;margin-top:12px;font-size:13px;color:#2563eb;text-decoration:none}
+  .sub-link:hover{text-decoration:underline}
+  .status-list{text-align:left;background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin:14px 0;font-size:14px;line-height:1.8}
+  .badge-ok{color:#15803d;font-weight:600}
+  .badge-warn{color:#b45309;font-weight:600}
+  .badge-err{color:#b91c1c;font-weight:600}
+</style></head><body><div class="card">${innerHtml}</div></body></html>`;
 
-  async function onMessage(message) {
-    if (!message?.chat?.id) return;
-    const chatId = String(message.chat.id);
-    if (chatId === GROUP_ID) return onGroupMessage(message);
-    if (message.chat.type !== 'private') return;       // 忽略其它群组/频道
-    return onPrivateMessage(message, chatId);
-  }
-
-  // ───────────────────────── 群组(话题) → 用户 ─────────────────────────
-  async function isAdminMessage(message) {
-    // 匿名管理员（以群身份发言）
-    if (message.sender_chat && String(message.sender_chat.id) === GROUP_ID) return true;
-    return checkIfAdmin(message.from?.id);
-  }
-
-  async function onGroupMessage(message) {
-    const isAnonAdmin = !!(message.sender_chat && String(message.sender_chat.id) === GROUP_ID);
-    if (message.from && (String(message.from.id) === BOT_ID || (message.from.is_bot && !isAnonAdmin))) return;
-    if (SERVICE_KEYS.some(k => k in message) || !CONTENT_KEYS.some(k => message[k] != null)) return;
-    const topicId = message.message_thread_id;
-    if (!topicId) return;                                               // General 话题的消息不转发
-    // General 里对某条消息的"回复"也带 message_thread_id，但不是话题消息，忽略
-    if (message.reply_to_message && message.is_topic_message !== true) return;
-
-    const privateChatId = await getPrivateChatId(topicId);
-    if (!privateChatId) return;
-    const msgText = message.text || '';
-
-    if (/^\/admin(@\w+)?(\s|$)/.test(msgText)) {
-      if (!(await isAdminMessage(message))) { await sendMessageToTopic(topicId, '只有管理员可以使用此功能。'); return; }
-      await sendAdminPanel(topicId, privateChatId, message.message_id);
-      return;
-    }
-    if (/^\/reset_user(@\w+)?(\s|$)/.test(msgText)) {
-      await handleResetUser(topicId, message, msgText);
-      return;
-    }
-
-    const r = await tg('copyMessage', { chat_id: privateChatId, from_chat_id: message.chat.id, message_id: message.message_id });
-    if (r.ok) {
-      bg(ackDelivered(topicId, message.message_id));
-    } else {
-      await sendMessageToTopic(topicId, `⚠️ 消息未能送达用户：${r.description || '未知错误'}`);
-    }
-  }
-
-  // #9：给管理员"已发送"反馈。优先用 👍 表情(不打扰)；群里不允许表情时退化为一条 2 秒后自动删除的提示
-  async function ackDelivered(topicId, messageId) {
-    const r = await tg('setMessageReaction', { chat_id: GROUP_ID, message_id: messageId, reaction: [{ type: 'emoji', emoji: '👍' }] }, 1);
-    if (r.ok) return;
-    const n = await sendMessageToTopic(topicId, '✅ 已发送', { disable_notification: true });
-    if (!n.ok) return;
-    await sleep(2000);
-    await deleteMessage(GROUP_ID, n.result.message_id);
-  }
-
-  async function getPrivateChatId(topicId) {
-    const m = await D1.prepare('SELECT chat_id FROM chat_topic_mappings WHERE topic_id = ?').bind(String(topicId)).first();
-    return m ? m.chat_id : null;
-  }
-
-  async function handleResetUser(topicId, message, msgText) {
-    if (!(await isAdminMessage(message))) { await sendMessageToTopic(topicId, '只有管理员可以使用此功能。'); return; }
-    const parts = msgText.trim().split(/\s+/);
-    if (parts.length !== 2 || !/^-?\d+$/.test(parts[1])) { await sendMessageToTopic(topicId, '用法：/reset_user <chat_id>'); return; }
-    await deleteUserData(parts[1]);
-    await sendMessageToTopic(topicId, `用户 ${parts[1]} 的状态已重置。`);
-  }
-
-  async function deleteUserData(chatId) {
-    await D1.batch([
-      D1.prepare('DELETE FROM user_states WHERE chat_id = ?').bind(chatId),
-      D1.prepare('DELETE FROM message_rates WHERE chat_id = ?').bind(chatId),
-      D1.prepare('DELETE FROM chat_topic_mappings WHERE chat_id = ?').bind(chatId)
-    ]);
-  }
-
-  // ───────────────────────── 用户 → 群组 ─────────────────────────
-  async function onPrivateMessage(message, chatId) {
-    if (message.from?.is_bot) return;
-    if (SERVICE_KEYS.some(k => k in message) || !CONTENT_KEYS.some(k => message[k] != null)) return;
-    const msgText = message.text || '';
-    const isStart = /^\/start(@\w+)?(\s|$)/.test(msgText);
-    const state = await getState(chatId);
-    const count = await bumpMessageRate(chatId);
-
-    if (state.is_blocked) {
-      if (count <= 3) await sendMessageToUser(chatId, '您已被拉黑，无法发送消息。请联系管理员解除拉黑。');
-      return;
-    }
-
-    const verificationEnabled = (await getSetting('verification_enabled')) !== 'false';   // 读取失败/缺失时按"开启"处理
-    if (verificationEnabled) {
-      const verified = !!state.is_verified && state.verified_expiry && nowSec() < state.verified_expiry;
-      if (verified) {
-        if (count > MAX_MESSAGES_PER_MINUTE) {
-          // 发送过快：撤销验证状态，必须重新验证
-          await D1.prepare('UPDATE user_states SET is_verified = 0, verified_expiry = NULL WHERE chat_id = ?').bind(chatId).run();
-          await sendMessageToUser(chatId, '您发送消息过于频繁，请重新完成验证。');
-          await issueChallenge(chatId, { force: true });
-          return;
-        }
-      } else {
-        if (count > Math.min(MAX_MESSAGES_PER_MINUTE, UNVERIFIED_MAX_PER_MIN)) return;   // 未验证用户刷屏：静默丢弃
-        const status = await issueChallenge(chatId, { force: isStart && count <= 5 });
-        if (status === 'pending') {
-          await sendMessageToUser(chatId, '请先完成上方的验证后再发送消息。如果看不到验证消息，请发送 /start 重新获取。');
-        }
-        return;
-      }
-    } else if (count > MAX_MESSAGES_PER_MINUTE) {
-      if (count === MAX_MESSAGES_PER_MINUTE + 1) {
-        await sendMessageToUser(chatId, '您发送消息过于频繁，请稍后再试。');
-      }
-      return;
-    }
-
-    if (isStart) {
-      if ((await bumpStartRate(chatId)) > 1) {
-        await sendMessageToUser(chatId, '您发送 /start 命令过于频繁，请稍后再试！');
-        return;
-      }
-      const raw = (await getSetting('user_raw_enabled')) === 'true';
-      await sendMessageToUser(chatId, `${raw ? START_TEXT + '\n' : ''}你好，欢迎使用私聊机器人，现在发送信息吧！`);
-      return;
-    }
-
-    await forwardToTopic(chatId, message);
-  }
-
-  function classifyTelegramError(desc) {
-    const d = String(desc || '').toLowerCase();
-    if (d.includes('topic_closed')) return 'closed';
-    if (d.includes('thread not found') || d.includes('topic_deleted') || d.includes('topic_id_invalid') || d.includes('message thread')) return 'gone';
-    return 'fail';
-  }
-
-  // 向话题发送文本，并校验消息真的落在目标话题里。
-  // Telegram 在话题已被删除时，有时不报错而是把消息静默投递到 General（issue #13），这里检测并纠正。
-  async function sendTextChecked(topicId, body, check, extra = {}) {
-    const r = await sendMessageToTopic(topicId, body, extra);
-    if (!r.ok) { const k = classifyTelegramError(r.description); if (k === 'fail') console.error('send to topic failed:', r.description); return k; }
-    if (check && routingCheck && Number(r.result?.message_thread_id) !== Number(topicId)) {
-      await deleteMessage(GROUP_ID, r.result.message_id);   // 清理误投到 General 的消息
-      return 'gone';
-    }
-    return 'ok';
-  }
-
-  async function forwardToTopic(chatId, message) {
-    const userInfo = await getUserInfo(chatId);
-    const nickname = userInfo.nickname || userInfo.username;
-    const body = message.text || '';
-    const isPlain = !!body && body.length <= 3800;
-
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const mapping = await getOrCreateTopic(chatId, userInfo);
-      if (!mapping) { await sendMessageToUser(chatId, '无法创建话题，请稍后再试或联系管理员。'); return; }
-      const { topicId, fresh } = mapping;
-      const check = !fresh;          // 刚创建的话题不可能已被删除，无需校验
-      let status;
-      let verifiedNow = fresh;
-
-      if (isPlain) {
-        status = await sendTextChecked(topicId, `${nickname}:\n${body}`, check);
-        if (status === 'ok') verifiedNow = true;
-      } else {
-        status = 'ok';
-        // 非文本消息(copyMessage 返回值不含话题信息)：路由校验过期时原子抢占发送一条静音探针，相册并发也只发一条
-        if (check && routingCheck && nowSec() - (Number(mapping.verified_at) || 0) > PROBE_INTERVAL) {
-          const claimed = await D1.prepare(
-            'UPDATE chat_topic_mappings SET verified_at = ?1 WHERE chat_id = ?2 AND topic_id = ?3 AND (verified_at IS NULL OR ?1 - verified_at > ?4)'
-          ).bind(nowSec(), chatId, String(topicId), PROBE_INTERVAL).run();
-          if (claimed.meta.changes === 1) {
-            status = await sendTextChecked(topicId, `📎 ${nickname}:`, true, { disable_notification: true });
-            if (status === 'ok') verifiedNow = true;
-          }
-        }
-        if (status === 'ok') {
-          let r = await tg('copyMessage', { chat_id: GROUP_ID, from_chat_id: message.chat.id, message_id: message.message_id, message_thread_id: Number(topicId) });
-          if (!r.ok && /can't be copied|message to copy|poll|dice|story/i.test(r.description || '')) {
-            // 骰子/测验投票/动态等不支持 copyMessage 的消息，仅在「用户 → 后台群」方向回退为 forwardMessage
-            r = await tg('forwardMessage', { chat_id: GROUP_ID, from_chat_id: message.chat.id, message_id: message.message_id, message_thread_id: Number(topicId) });
-          }
-          if (!r.ok) { status = classifyTelegramError(r.description); if (status === 'fail') console.error('copyMessage failed:', redact(r.description)); }
-        }
-      }
-
-      if (status === 'ok') {
-        await D1.prepare('UPDATE chat_topic_mappings SET last_active = ?1, verified_at = CASE WHEN ?2 = 1 THEN ?1 ELSE verified_at END WHERE chat_id = ?3 AND topic_id = ?4')
-          .bind(nowSec(), verifiedNow ? 1 : 0, chatId, String(topicId)).run();
-        return;
-      }
-      if (status === 'closed') {
-        const re = await tg('reopenForumTopic', { chat_id: GROUP_ID, message_thread_id: Number(topicId) });
-        if (re.ok) continue;
-        break;
-      }
-      if (status === 'gone') {
-        // 仅当映射仍指向这个失效话题时才删除，避免误删并发创建的新映射
-        await D1.prepare('DELETE FROM chat_topic_mappings WHERE chat_id = ? AND topic_id = ?').bind(chatId, String(topicId)).run();
-        continue;
-      }
-      break;   // 其它错误：不要重试，避免重复发送
-    }
-    await sendMessageToUser(chatId, '消息转发失败，请稍后再试或联系管理员。');
-  }
-
-  async function getUserInfo(chatId) {
-    const cached = userInfoCache.get(chatId);
-    if (cached && cached.exp > nowMs()) return cached.info;
-    const data = await tg('getChat', { chat_id: chatId });
-    if (!data.ok) return { id: chatId, username: `User_${chatId}`, rawUsername: null, nickname: `User_${chatId}` };   // 失败不缓存
-    const r = data.result;
-    const rawName = r.first_name ? `${r.first_name}${r.last_name ? ' ' + r.last_name : ''}` : '';
-    const nickname = sanitizeTopicTitle(rawName, r.username || `User_${chatId}`);
-    const info = { id: r.id || chatId, username: r.username || `User_${chatId}`, rawUsername: r.username || null, nickname };
-    userInfoCache.set(chatId, { info, exp: nowMs() + 600000 });
-    return info;
-  }
-
-  async function getMapping(chatId) {
-    const r = await D1.prepare('SELECT topic_id, verified_at FROM chat_topic_mappings WHERE chat_id = ?').bind(chatId).first();
-    return r ? { topicId: String(r.topic_id), verified_at: r.verified_at, fresh: false } : null;
-  }
-
-  // 话题创建用 D1 互斥锁：并发消息只会创建一个话题，且都发往同一个话题
-  async function getOrCreateTopic(chatId, userInfo) {
-    let m = await getMapping(chatId);
-    if (m) return m;
-
-    const lockName = `topic:${chatId}`;
-    const owner = randHex(8);
-    for (let i = 0; i < 15; i++) {
-      if (await acquireLock(lockName, owner, 30000)) {
-        try {
-          m = await getMapping(chatId);                        // 拿到锁后再次检查
-          if (m) return m;
-          const topicId = await createForumTopic(userInfo);
-          if (!topicId) return null;
-          const t = nowSec();
-          await D1.prepare('INSERT OR REPLACE INTO chat_topic_mappings (chat_id, topic_id, last_active, verified_at) VALUES (?, ?, ?, ?)')
-            .bind(chatId, String(topicId), t, t).run();
-          return { topicId: String(topicId), verified_at: t, fresh: true };
-        } finally {
-          await releaseLock(lockName, owner);
-        }
-      }
-      await sleep(Math.min(200 + i * 150, 1000));              // 其他请求正在创建，退避等待（总计约 11.5 秒，D1 查询保持在免费限额内）
-      m = await getMapping(chatId);
-      if (m) return m;
-    }
-    return null;
-  }
-
-  async function createForumTopic(userInfo) {
-    const nickname = userInfo.nickname || userInfo.username;
-    const fallbackTitle = `User_${userInfo.id}`;
-    const title = sanitizeTopicTitle(nickname, fallbackTitle);
-    let created = await tg('createForumTopic', { chat_id: GROUP_ID, name: title });
-    if (!created.ok && title !== fallbackTitle && /topic_title_empty/i.test(created.description || '')) {
-      created = await tg('createForumTopic', { chat_id: GROUP_ID, name: fallbackTitle });
-    }
-    if (!created.ok) { console.error('createForumTopic failed:', created.description); return null; }
-    const topicId = created.result.message_thread_id;
-    const time = new Date().toISOString().replace('T', ' ').substring(0, 19);
-    const uname = userInfo.rawUsername ? `@${userInfo.rawUsername}` : '无';
-    const pinned = await sendMessageToTopic(topicId,
-      `昵称: ${nickname}\n用户名: ${uname}\nUserID: ${userInfo.id}\n发起时间: ${time}\n\n${NOTIFICATION_TEXT}`);
-    if (pinned.ok) {
-      // 自校准：新建话题里的第一条消息一定在该话题内。若返回值里没有 message_thread_id，说明无法用它做路由校验，关闭校验以免误判
-      if (Number(pinned.result?.message_thread_id) !== Number(topicId) && routingCheck) {
-        routingCheck = false;
-        console.error('sendMessage result lacks message_thread_id; routing check disabled');
-      }
-      await tg('pinChatMessage', { chat_id: GROUP_ID, message_id: pinned.result.message_id, message_thread_id: Number(topicId), disable_notification: true });
-    }
-    return topicId;
-  }
-
-  // ───────────────────────── 验证码 ─────────────────────────
-  function buildMathChallenge() {
-    const a = randInt(6, 19), b = randInt(6, 19), c = randInt(10, 99);
-    const sub = randInt(0, 1) === 1;
-    const answer = sub ? a * b - c : a * b + c;
-    const question = `${a} × ${b} ${sub ? '−' : '+'} ${c}`;
-    const options = new Set([answer]);
-    while (options.size < 4) {
-      options.add(answer + randInt(1, 12) * (randInt(0, 1) ? 1 : -1));
-    }
-    return { question, answer: String(answer), options: shuffle([...options]) };
-  }
-
-  // 下发验证。返回 'issued' | 'pending'(已有未过期验证) | 'locked'(失败过多冷却中) | 'error'
-  // 原子"抢占"：并发多条消息只会有一个请求真正下发验证，其余返回 pending
-  async function issueChallenge(chatId, { force = false } = {}) {
-    const t = nowSec();
-    const token = randHex(16);
-    const expiry = t + CHALLENGE_TTL;
-    const ch = USE_TURNSTILE ? null : buildMathChallenge();
-
-    const claimed = await D1.prepare(
-      `UPDATE user_states SET verify_token = ?1, verification_code = ?2, code_expiry = ?3, is_verifying = 1
-       WHERE chat_id = ?4
-         AND (verify_locked_until IS NULL OR verify_locked_until <= ?5)
-         AND (?6 = 1 OR verify_token IS NULL OR code_expiry IS NULL OR code_expiry <= ?5)
-       RETURNING last_verification_message_id`
-    ).bind(token, ch ? ch.answer : null, expiry, chatId, t, force ? 1 : 0).first();
-
-    if (!claimed) {
-      const s = await D1.prepare('SELECT verify_locked_until FROM user_states WHERE chat_id = ?').bind(chatId).first();
-      if (s && s.verify_locked_until > t) {
-        const mins = Math.max(1, Math.ceil((s.verify_locked_until - t) / 60));
-        await sendMessageToUser(chatId, `验证失败次数过多，请 ${mins} 分钟后再试。`);
-        return 'locked';
-      }
-      return 'pending';
-    }
-
-    if (claimed.last_verification_message_id) await deleteMessage(chatId, claimed.last_verification_message_id);
-
-    let msgText, markup;
-    if (USE_TURNSTILE) {
-      msgText = '请先点击下方按钮，在网页中完成人机验证（5 分钟内有效）。完成后即可直接发送消息。';
-      markup = { inline_keyboard: [[{ text: '🔐 点击进行人机验证', url: `${BASE_URL || origin}/verify?t=${token}` }]] };
-    } else {
-      msgText = `请先完成验证后再发送消息。\n请计算：${ch.question} = ?（点击下方按钮完成验证）`;
-      // callback_data 只含一次性 token 与所选值，不含对错信息；答案只存在服务端
-      markup = { inline_keyboard: [ch.options.map(o => ({ text: String(o), callback_data: `v:${token}:${o}` }))] };
-    }
-    const r = await sendMessageToUser(chatId, msgText, { reply_markup: markup });
-    if (r.ok) {
-      await D1.prepare('UPDATE user_states SET last_verification_message_id = ? WHERE chat_id = ? AND verify_token = ?')
-        .bind(String(r.result.message_id), chatId, token).run();
-      return 'issued';
-    }
-    // 发送失败：释放占位，允许用户下次重试
-    await D1.prepare('UPDATE user_states SET verify_token = NULL, verification_code = NULL, code_expiry = NULL, is_verifying = 0 WHERE chat_id = ? AND verify_token = ?').bind(chatId, token).run();
-    console.error('send challenge failed:', r.description);
-    return 'error';
-  }
-
-  async function markVerified(chatId) {
-    await D1.batch([
-      D1.prepare(
-        `UPDATE user_states SET is_verified = 1, verified_expiry = ?, verification_code = NULL, code_expiry = NULL, verify_token = NULL,
-         verify_attempts = 0, verify_locked_until = NULL, last_verification_message_id = NULL, is_first_verification = 0, is_verifying = 0
-         WHERE chat_id = ?`
-      ).bind(nowSec() + VERIFIED_TTL, chatId),
-      D1.prepare('UPDATE message_rates SET message_count = 0, window_start = ? WHERE chat_id = ?').bind(nowMs(), chatId)
-    ]);
-  }
-
-  async function onVerified(chatId) {
-    const raw = (await getSetting('user_raw_enabled')) === 'true';
-    await sendMessageToUser(chatId, `✅ 验证成功！${raw ? '\n' + START_TEXT : ''}\n你好，欢迎使用私聊机器人，现在可以发送消息了。`);
-    const info = await getUserInfo(chatId);
-    await getOrCreateTopic(chatId, info);
-  }
-
-  // 数学题回调（未启用 Turnstile 时）
-  async function handleVerifyCallback(cb) {
-    const chatId = String(cb.message?.chat?.id ?? '');
-    const msgId = cb.message?.message_id;
-    const parts = (cb.data || '').split(':');
-    let answered = false;
-    const ack = async (t, alert) => { answered = true; await answerCb(cb.id, t, alert); };
-    try {
-      if (USE_TURNSTILE) {
-        await ack('验证方式已更新，请重新发送消息获取新验证', true);
-        if (chatId && msgId) await deleteMessage(chatId, msgId);
-        return;
-      }
-      if (!chatId || String(cb.from?.id ?? '') !== chatId || parts.length !== 3 || !/^[a-f0-9]{32}$/.test(parts[1]) || !/^-?\d{1,6}$/.test(parts[2])) {
-        await ack(); return;
-      }
-      const [, token, value] = parts;
-
-      // 原子"消费"：同一个 token 只有一次点击能拿到答案，并发点击多个选项无法穷举
-      const row = await D1.prepare(
-        `UPDATE user_states SET verify_token = NULL WHERE chat_id = ?1 AND verify_token = ?2 AND code_expiry > ?3 AND verification_code IS NOT NULL
-         RETURNING verification_code, verify_attempts`
-      ).bind(chatId, token, nowSec()).first();
-
-      if (!row) {
-        const cur = await D1.prepare('SELECT verify_token, code_expiry, is_verified, verified_expiry FROM user_states WHERE chat_id = ?').bind(chatId).first();
-        if (cur && cur.is_verified && cur.verified_expiry > nowSec()) { await ack('您已通过验证'); await deleteMessage(chatId, msgId); return; }
-        if (cur && cur.verify_token && cur.code_expiry > nowSec()) { await ack('该验证已失效，请使用最新的验证消息', true); await deleteMessage(chatId, msgId); return; }
-        await ack('验证已过期，已为您发送新的验证');
-        await deleteMessage(chatId, msgId);
-        await issueChallenge(chatId);
-        return;
-      }
-
-      if (value === row.verification_code) {
-        await ack('✅ 验证成功');
-        await deleteMessage(chatId, msgId);
-        await markVerified(chatId);
-        await onVerified(chatId);
-        return;
-      }
-
-      const fails = (Number(row.verify_attempts) || 0) + 1;
-      await deleteMessage(chatId, msgId);
-      if (fails >= MAX_FAILS) {
-        await D1.prepare('UPDATE user_states SET verify_attempts = 0, verify_locked_until = ?, is_verifying = 0, verification_code = NULL, code_expiry = NULL WHERE chat_id = ?')
-          .bind(nowSec() + FAIL_LOCK_SECONDS, chatId).run();
-        await ack('答错次数过多，请稍后再试', true);
-        await sendMessageToUser(chatId, `验证失败次数过多，请 ${FAIL_LOCK_SECONDS / 60} 分钟后再试。`);
-        return;
-      }
-      await D1.prepare('UPDATE user_states SET verify_attempts = ? WHERE chat_id = ?').bind(fails, chatId).run();
-      await ack(`答案错误，还可尝试 ${MAX_FAILS - fails} 次`);
-      await issueChallenge(chatId);
-    } finally {
-      if (!answered) await answerCb(cb.id);     // 保证按钮不会一直转圈（issue #5/#11）
-    }
-  }
-
-  // ───────────────────────── Turnstile 网页验证 ─────────────────────────
-  function htmlResponse(body, status = 200) {
-    return new Response(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>人机验证</title><style>body{font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;background:#f5f6f8}
-.card{background:#fff;padding:32px;border-radius:12px;box-shadow:0 2px 12px rgba(0,0,0,.1);text-align:center;max-width:90vw}
-button{margin-top:16px;padding:10px 24px;border:0;border-radius:8px;background:#2481cc;color:#fff;font-size:16px;cursor:pointer}</style></head>
-<body><div class="card">${body}</div></body></html>`, {
+    return new Response(html, {
       status,
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
@@ -1045,136 +1166,1627 @@ button{margin-top:16px;padding:10px 24px;border:0;border-radius:8px;background:#
     });
   }
 
-  async function handleTurnstilePage(u) {
-    const token = u.searchParams.get('t') || '';
-    if (!/^[a-f0-9]{32}$/.test(token)) return htmlResponse('<p>链接无效。</p>', 400);
-    const row = await D1.prepare('SELECT chat_id FROM user_states WHERE verify_token = ? AND code_expiry > ?').bind(token, nowSec()).first();
-    if (!row) return htmlResponse('<p>验证链接已失效，请回到 Telegram 重新发送消息获取新的验证。</p>', 410);
-    return htmlResponse(`<h3>请完成人机验证</h3>
-<form id="f" method="POST" action="/verify" onsubmit="if(window._s)return false;window._s=true;"><input type="hidden" name="t" value="${escapeHtml(token)}">
-<div class="cf-turnstile" data-sitekey="${escapeHtml(TURNSTILE_SITE_KEY)}" data-callback="ctt_done"></div>
-<p id="err" style="display:none;color:#c00;font-size:14px">验证组件加载失败，请检查网络或关闭广告拦截后刷新重试。</p>
-<button type="submit">提交</button></form>
-<script>function ctt_done(){var f=document.getElementById('f');if(!window._s&&f){window._s=true;f.submit();}}</script>
-<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer onerror="document.getElementById('err').style.display='block'"></script>`);
+  function wantsHtml(request, url) {
+    if (url.searchParams.get('format') === 'text') return false;
+    if (url.searchParams.get('format') === 'html') return true;
+    const accept = request.headers.get('Accept') || '';
+    return accept.includes('text/html');
   }
 
-  async function handleTurnstilePost(req) {
+  function renderHomeResponse(request, url, report) {
+    const plainLines = [
+      `CTT v${VERSION} 运行中。`,
+      `数据库：${report.dbLine}`,
+      `Webhook：${report.webhookLine}`,
+      `群组：${report.groupLine}`,
+      `验证方式：${report.verifyLine}`,
+      `话题自动清理：${report.ttlLine}`
+    ];
+    const plainBody = plainLines.join('\n') + '\n' + (report.updateLine || '');
+
+    if (!wantsHtml(request, url)) {
+      return textResponse(plainBody, report.status);
+    }
+
+    const fmtBadge = (val) => {
+      const cls = /^(正常|已设置)$/.test(val)
+        ? 'badge-ok'
+        : /失败|有问题|无法/.test(val)
+          ? 'badge-err'
+          : 'badge-warn';
+      return `<span class="${cls}">${escapeHtml(val)}</span>`;
+    };
+
+    const htmlInner = `
+      <h2>🚀 CTT v${escapeHtml(VERSION)} 运行中。</h2>
+      <p style="font-size:13px;color:#64748b">CFTeleTrans 私聊分组转发机器人自检面板</p>
+      <div class="status-list">
+        <div>🗄️ 数据库：${fmtBadge(report.dbLine)}</div>
+        <div>🔗 Webhook：${fmtBadge(report.webhookLine)}</div>
+        <div>👥 群组：${fmtBadge(report.groupLine)}</div>
+        <div>🛡️ 验证方式：<span>${escapeHtml(report.verifyLine)}</span></div>
+        <div>🧹 话题自动清理：<span>${escapeHtml(report.ttlLine)}</span></div>
+        ${report.updateLine ? `<div>📦 ${escapeHtml(report.updateLine.trim())}</div>` : ''}
+      </div>
+      <p style="font-size:12px;color:#94a3b8;margin-top:10px">在后台话题发送 <code>/admin</code> 即可管理验证码开关与验证模式</p>`;
+    return htmlCardResponse(`CTT v${VERSION} 状态自检`, htmlInner, report.status);
+  }
+
+  function adminAuthPassed(url) {
+    if (!ADMIN_KEY) return true;
+    const provided = url.searchParams.get('key') || '';
+    return timingSafeEqual(provided, ADMIN_KEY);
+  }
+
+  async function handleRequest(request) {
+    const url = new URL(request.url);
+
+    // 1) 首页一键激活与可视化部署自检
+    if (url.pathname === '/') {
+      const missing = [];
+      if (!D1) missing.push('D1 (数据库绑定，绑定变量名必须是大写 D1)');
+      if (!BOT_TOKEN) missing.push('BOT_TOKEN_ENV');
+      else if (!BOT_ID) missing.push('BOT_TOKEN_ENV (Token 格式不正确)');
+      if (!GROUP_ID) missing.push('GROUP_ID_ENV');
+
+      if (missing.length > 0) {
+        const msg = `CTT 配置不完整，缺少或无效：\n- ${missing.join('\n- ')}\n`;
+        if (wantsHtml(request, url)) {
+          return htmlCardResponse(
+            'CTT 配置不完整',
+            `<h3 class="badge-err">⚠️ CTT 配置不完整</h3><div class="status-list">${missing.map((m) => `<div>• ${escapeHtml(m)}</div>`).join('')}</div><p>请在 Cloudflare 控制台「设置 &gt; 变量和机密 / 绑定」中补齐后刷新本页。</p>`,
+            500
+          );
+        }
+        return textResponse(msg, 500);
+      }
+
+      try {
+        await ensureSchemaOnce();
+        webhookSecret = await computeWebhookSecret();
+        const verifyMode = await getEffectiveVerifyMode();
+        const isPreview = !BASE_URL && isEphemeralPreviewOrigin(origin, request);
+        const cfgKey = `${BOT_TOKEN}|${GROUP_ID}|${verifyMode}|${TOPIC_TTL_DAYS}|${BASE_URL || origin}|${isPreview}`;
+
+        if (homeDiagCache.key === cfgKey && homeDiagCache.exp > nowMs() && homeDiagCache.report) {
+          return renderHomeResponse(request, url, homeDiagCache.report);
+        }
+
+        const targetOrigin = await resolveBestWebhookOrigin(request);
+        let webhookOk = false;
+        let webhookLine;
+        if (!targetOrigin || !targetOrigin.startsWith('https://')) {
+          webhookLine = isPreview
+            ? '未自动设置（当前为编辑器预览或 HTTP 地址，请访问部署后的正式 HTTPS 域名完成绑定）'
+            : '未自动设置（当前为 HTTP，部署到 HTTPS 域名后访问即可）';
+        } else {
+          const whRes = await ensureWebhookOnce(targetOrigin);
+          webhookOk = !!whRes.ok;
+          webhookLine = whRes.ok ? '已设置' : `设置失败 - ${redact(whRes.description)}`;
+        }
+
+        const groupLine = await diagnoseGroup();
+        const updateLine = await checkUpdate();
+        const verifyLine = verifyMode === 'turnstile'
+          ? 'Turnstile'
+          : verifyMode === 'image'
+            ? '内置图形验证码'
+            : '多题型按钮验证（支持 /admin 切换图形验证码或配置 Turnstile）';
+        const ttlLine = TOPIC_TTL_DAYS ? `${TOPIC_TTL_DAYS} 天` : '未开启';
+
+        const report = {
+          status: 200,
+          dbLine: '正常',
+          webhookLine,
+          groupLine,
+          verifyLine,
+          ttlLine,
+          updateLine
+        };
+        homeDiagCache = {
+          key: cfgKey,
+          exp: nowMs() + (webhookOk && groupLine === '正常' ? 30000 : 2000),
+          report
+        };
+        return renderHomeResponse(request, url, report);
+      } catch (err) {
+        console.error('Home init error:', redact((err && err.stack) || err));
+        return textResponse(`初始化失败：${redact((err && err.message) || err)}\n`, 500);
+      }
+    }
+
+    // 其余接口均要求基础配置齐全
+    if (!D1) return textResponse('Server configuration error: D1 database is not bound', 500);
+    if (!BOT_TOKEN || !BOT_ID || !GROUP_ID) {
+      return textResponse('Server configuration error: Missing required environment variables', 500);
+    }
+
+    webhookSecret = await computeWebhookSecret();
+
+    // 2) Telegram Webhook 接收端点
+    if (url.pathname === '/webhook') {
+      if (request.method !== 'POST') return textResponse('Method Not Allowed', 405);
+
+      const contentLen = Number(request.headers.get('content-length') || 0);
+      if (contentLen > MAX_WEBHOOK_BODY_BYTES) {
+        return textResponse('Payload Too Large', 413);
+      }
+
+      const incomingSecret = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+      if (!timingSafeEqual(incomingSecret, webhookSecret)) {
+        // 兼容从 1.x 直接覆盖代码升级但未访问首页的情况：仅在 Telegram 已配置旧版无密钥 Webhook 时限频自动补齐密钥
+        if (!CUSTOM_WEBHOOK_SECRET_RAW && nowMs() - lastWebhookAutoFixMs > 5 * 60 * 1000) {
+          lastWebhookAutoFixMs = nowMs();
+          bg((async () => {
+            const info = await tg('getWebhookInfo', {}, 1);
+            const currentUrl = info.ok ? String(info.result?.url || '').trim() : '';
+            if (!currentUrl) return;
+            const exOrigin = extractWebhookOrigin(currentUrl);
+            const target = BASE_URL || exOrigin || (!isEphemeralPreviewOrigin(origin, request) ? origin : null);
+            if (target && target.startsWith('https://')) {
+              await registerWebhook(target);
+            }
+          })());
+        }
+        return textResponse('Forbidden', 403);
+      }
+
+      await ensureSchemaOnce();
+
+      let rawBody;
+      try {
+        rawBody = await request.text();
+      } catch (_) {
+        return textResponse('Bad Request', 400);
+      }
+      if (rawBody.length > MAX_WEBHOOK_BODY_BYTES) {
+        return textResponse('Payload Too Large', 413);
+      }
+
+      let update;
+      try {
+        update = JSON.parse(rawBody);
+      } catch (_) {
+        return textResponse('Bad Request', 400);
+      }
+      if (!update || typeof update !== 'object' || Array.isArray(update)) {
+        return textResponse('Bad Request', 400);
+      }
+
+      // 业务异常一律捕获并返回 200 OK，防止 Telegram 队列死循环重投单条异常消息
+      try {
+        await processUpdateWithAutoRepair(update);
+      } catch (err) {
+        console.error('handleUpdate error:', redact((err && err.stack) || err));
+        const chat = update?.message?.chat;
+        if (chat && chat.type === 'private' && chat.id != null) {
+          bg(sendMessageToUser(String(chat.id), '处理消息时出现临时错误，请稍后重试。'));
+        }
+        if (update?.callback_query?.id) {
+          bg(answerCb(update.callback_query.id, '处理失败，请稍后重试', true));
+        }
+      }
+
+      bg(maintenance());
+      return textResponse('OK');
+    }
+
+    // 3) 网页人机验证端点（同时支持 Cloudflare Turnstile 与内置零配置 SVG 图形验证码）
+    if (url.pathname === '/verify') {
+      if (!['GET', 'HEAD', 'POST'].includes(request.method)) {
+        return textResponse('Method Not Allowed', 405);
+      }
+      await ensureSchemaOnce();
+      const verifyMode = await getEffectiveVerifyMode();
+      if (verifyMode === 'turnstile') {
+        return request.method === 'POST'
+          ? await handleTurnstilePost(request)
+          : await handleTurnstilePage(url);
+      }
+      if (verifyMode === 'image') {
+        return request.method === 'POST'
+          ? await handleImageCaptchaPost(request)
+          : await handleImageCaptchaPage(url, request.method);
+      }
+      return textResponse('Not Found', 404);
+    }
+
+    // 4) 运维管理端点（100% 兼容 1.x /registerWebhook、/checkTables、/unRegisterWebhook，并支持 ADMIN_KEY_ENV 保护）
+    if (['/registerWebhook', '/unRegisterWebhook', '/checkTables'].includes(url.pathname)) {
+      if (!adminAuthPassed(url)) {
+        return textResponse('Not Found', 404);
+      }
+      await ensureSchemaOnce();
+
+      if (url.pathname === '/checkTables') {
+        await ensureSchema(true);
+        homeDiagCache = { key: null, exp: 0, report: null };
+        return textResponse('Database tables checked and repaired');
+      }
+
+      if (url.pathname === '/registerWebhook') {
+        const target = BASE_URL || (!isEphemeralPreviewOrigin(origin, request) ? origin : await resolveBestWebhookOrigin(request));
+        if (!target || !target.startsWith('https://')) {
+          return textResponse('Cannot register webhook on non-HTTPS or preview origin', 400);
+        }
+        const res = await registerWebhook(target);
+        homeDiagCache = { key: null, exp: 0, report: null };
+        return textResponse(res.ok ? 'Webhook set successfully' : redact(JSON.stringify(res, null, 2)), res.ok ? 200 : 502);
+      }
+
+      if (url.pathname === '/unRegisterWebhook') {
+        // 未配置 ADMIN_KEY_ENV 时，普通浏览器/爬虫裸 GET 需二次确认，防止扫描器误删 Webhook；带 ADMIN_KEY 或 confirm=1 或 POST 直接执行
+        const confirmed = !!ADMIN_KEY || request.method === 'POST' || url.searchParams.get('confirm') === '1';
+        if (!confirmed) {
+          return htmlCardResponse(
+            '确认移除 Webhook',
+            `<h3>⚠️ 确认移除 Webhook？</h3>
+             <p>移除后机器人将暂停接收所有 Telegram 消息，直到重新访问首页或 <code>/registerWebhook</code>。</p>
+             <form method="POST" action="/unRegisterWebhook">
+               <button type="submit" class="btn-danger">确认移除 Webhook</button>
+             </form>`,
+            200
+          );
+        }
+        const res = await tg('deleteWebhook', {});
+        webhookSetupState = { key: null, promise: null };
+        homeDiagCache = { key: null, exp: 0, report: null };
+        return textResponse(res.ok ? 'Webhook removed' : redact(JSON.stringify(res, null, 2)), res.ok ? 200 : 502);
+      }
+    }
+
+    return textResponse('Not Found', 404);
+  }
+
+  // ───────────────────────── Update 幂等去重与数据库缺表实时自愈 ─────────────────────────
+  async function processUpdateWithAutoRepair(update) {
+    try {
+      await handleUpdate(update);
+    } catch (err) {
+      if (/no such (table|column)/i.test((err && err.message) || '')) {
+        schemaInitPromise = null;
+        forceSchemaRepair = true;
+        await ensureSchemaOnce();
+        // 若去重表刚才被删或已写入但业务表缺失，清理本次 update_id 记录后无缝重试一次
+        if (typeof update.update_id === 'number') {
+          try {
+            await D1.prepare('DELETE FROM processed_updates WHERE update_id = ?').bind(update.update_id).run();
+          } catch (_) { /* ignore */ }
+        }
+        await handleUpdate(update);
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async function handleUpdate(update) {
+    if (typeof update.update_id === 'number') {
+      const dedup = await D1.prepare(
+        'INSERT OR IGNORE INTO processed_updates (update_id, created_at) VALUES (?, ?)'
+      ).bind(update.update_id, nowSec()).run();
+      if ((dedup?.meta?.changes || 0) === 0) {
+        return;
+      }
+    }
+
+    if (update.message) {
+      await onMessage(update.message);
+    } else if (update.callback_query) {
+      await onCallbackQuery(update.callback_query);
+    }
+  }
+
+  async function onMessage(message) {
+    if (!message || !message.chat || message.chat.id == null) return;
+    const chatId = String(message.chat.id);
+    if (chatId === GROUP_ID) {
+      await onGroupMessage(message);
+      return;
+    }
+    if (message.chat.type !== 'private') {
+      return;
+    }
+    await onPrivateMessage(message, chatId);
+  }
+
+  // ───────────────────────── 群组话题 → 私聊用户 (含管理员命令与送达反馈) ─────────────────────────
+  async function isAdminMessage(message) {
+    if (message.sender_chat && String(message.sender_chat.id) === GROUP_ID) {
+      return true;
+    }
+    return await checkIfAdmin(message.from?.id);
+  }
+
+  async function onGroupMessage(message) {
+    const isAnonGroupAdmin = !!(message.sender_chat && String(message.sender_chat.id) === GROUP_ID);
+    if (message.from && (String(message.from.id) === BOT_ID || (message.from.is_bot && !isAnonGroupAdmin))) {
+      return;
+    }
+    if (SERVICE_KEYS.some((k) => k in message) || !CONTENT_KEYS.some((k) => message[k] != null)) {
+      return;
+    }
+
+    const topicId = message.message_thread_id;
+    if (!topicId) return; // General 主话题消息绝不向用户转发
+    if (message.reply_to_message && message.is_topic_message !== true) {
+      return; // General 中回复普通消息也可能携带 message_thread_id，严格忽略
+    }
+
+    const msgText = (message.text || '').trim();
+
+    // /reset_user <chat_id> 允许在任意绑定话题或存在映射的话题中使用
+    const privateChatId = await getPrivateChatId(topicId);
+    if (!privateChatId) {
+      if (/^\/reset_user(@\w+)?(\s|$)/.test(msgText)) {
+        await handleResetUserCommand(topicId, message, msgText);
+      }
+      return;
+    }
+
+    // 话题内管理员命令路由
+    if (/^\/admin(@\w+)?(\s|$)/.test(msgText)) {
+      if (!(await isAdminMessage(message))) {
+        await sendMessageToTopic(topicId, '只有管理员可以使用此功能。');
+        return;
+      }
+      await sendAdminPanel(topicId, privateChatId, message.message_id);
+      return;
+    }
+
+    if (/^\/reset_user(@\w+)?(\s|$)/.test(msgText)) {
+      await handleResetUserCommand(topicId, message, msgText);
+      return;
+    }
+
+    if (/^\/status(@\w+)?(\s|$)/.test(msgText)) {
+      if (!(await isAdminMessage(message))) {
+        await sendMessageToTopic(topicId, '只有管理员可以使用此功能。');
+        return;
+      }
+      await sendUserStatusSummary(topicId, privateChatId);
+      return;
+    }
+
+    if (/^\/(block|unblock|verify_user)(@\w+)?(\s|$)/.test(msgText)) {
+      if (!(await isAdminMessage(message))) {
+        await sendMessageToTopic(topicId, '只有管理员可以使用此功能。');
+        return;
+      }
+      await handleQuickAdminCommand(topicId, privateChatId, msgText);
+      return;
+    }
+
+    // 正常管理员回复转发至用户私聊
+    const copyRes = await tg('copyMessage', {
+      chat_id: privateChatId,
+      from_chat_id: message.chat.id,
+      message_id: message.message_id
+    });
+
+    if (copyRes.ok) {
+      bg(D1.prepare('UPDATE chat_topic_mappings SET last_active = ? WHERE chat_id = ? AND topic_id = ?')
+        .bind(nowSec(), privateChatId, String(topicId)).run());
+      bg(ackDelivered(topicId, message.message_id));
+    } else {
+      await sendMessageToTopic(topicId, `⚠️ 消息未能送达用户：${copyRes.description || '未知错误（可能用户已停用并屏蔽机器人）'}`);
+    }
+  }
+
+  // Issue #9：管理员消息送达确认。优先点 👍 表情响应；若群组关闭了表情反应，自动降级为 2 秒后销毁的轻提示
+  async function ackDelivered(topicId, messageId) {
+    const reactRes = await tg('setMessageReaction', {
+      chat_id: GROUP_ID,
+      message_id: messageId,
+      reaction: [{ type: 'emoji', emoji: '👍' }]
+    }, 1);
+    if (reactRes.ok) return;
+
+    const notice = await sendMessageToTopic(topicId, '✅ 已发送', { disable_notification: true });
+    if (!notice.ok || !notice.result?.message_id) return;
+    await sleep(2000);
+    await deleteMessage(GROUP_ID, notice.result.message_id);
+  }
+
+  async function getPrivateChatId(topicId) {
+    const row = await D1.prepare('SELECT chat_id FROM chat_topic_mappings WHERE topic_id = ?')
+      .bind(String(topicId))
+      .first();
+    return row ? String(row.chat_id) : null;
+  }
+
+  async function handleResetUserCommand(topicId, message, msgText) {
+    if (!(await isAdminMessage(message))) {
+      await sendMessageToTopic(topicId, '只有管理员可以使用此功能。');
+      return;
+    }
+    const parts = msgText.trim().split(/\s+/);
+    if (parts.length !== 2 || !/^-?\d+$/.test(parts[1])) {
+      await sendMessageToTopic(topicId, '用法：/reset_user <chat_id>');
+      return;
+    }
+    const targetChatId = parts[1];
+    await deleteUserData(targetChatId);
+    await sendMessageToTopic(topicId, `用户 ${targetChatId} 的状态已重置。`);
+  }
+
+  async function handleQuickAdminCommand(topicId, currentPrivateChatId, msgText) {
+    const parts = msgText.trim().split(/\s+/);
+    const cmd = parts[0].replace(/^\/|@\w+$/g, '').toLowerCase();
+    const targetId = parts[1] && /^-?\d+$/.test(parts[1]) ? parts[1] : currentPrivateChatId;
+
+    if (cmd === 'block') {
+      await blockUser(targetId);
+      await sendMessageToTopic(topicId, `🚫 用户 ${targetId} 已被拉黑，消息将不再转发。`);
+    } else if (cmd === 'unblock') {
+      await unblockUser(targetId);
+      await sendMessageToTopic(topicId, `✅ 用户 ${targetId} 已解除拉黑并清除验证冷却。`);
+    } else if (cmd === 'verify_user') {
+      await markVerified(targetId);
+      await sendMessageToTopic(topicId, `✅ 已手动将用户 ${targetId} 标记为验证通过（有效期 24 小时）。`);
+    }
+  }
+
+  async function sendUserStatusSummary(topicId, privateChatId) {
+    const [state, extraBatch, verifyMode] = await Promise.all([
+      getState(privateChatId),
+      D1.batch([
+        D1.prepare('SELECT message_count, window_start FROM message_rates WHERE chat_id = ?').bind(privateChatId),
+        D1.prepare('SELECT topic_id, last_active FROM chat_topic_mappings WHERE chat_id = ?').bind(privateChatId)
+      ]),
+      getEffectiveVerifyMode()
+    ]);
+    const rate = extraBatch[0]?.results?.[0] || null;
+    const mapping = extraBatch[1]?.results?.[0] || null;
+    const sec = nowSec();
+    const blocked = asBool(state.is_blocked);
+    const verified = asBool(state.is_verified) && state.verified_expiry && sec < Number(state.verified_expiry);
+    const remainHours = verified ? ((Number(state.verified_expiry) - sec) / 3600).toFixed(1) : '0';
+    const locked = state.verify_locked_until && Number(state.verify_locked_until) > sec
+      ? `冷却中（剩余 ${Math.ceil((Number(state.verify_locked_until) - sec) / 60)} 分钟）`
+      : '无';
+    const recentRate = rate && rate.window_start && (nowMs() - Number(rate.window_start) <= RATE_WINDOW_MS)
+      ? Number(rate.message_count) || 0
+      : 0;
+    const lastActiveStr = mapping?.last_active
+      ? new Date(Number(mapping.last_active) * 1000).toISOString().replace('T', ' ').substring(0, 19)
+      : '未知';
+
+    const summary =
+      `📊 用户状态详情\n` +
+      `━━━━━━━━━━━━━━\n` +
+      `• 用户 ID：${privateChatId}\n` +
+      `• 话题 ID：${mapping?.topic_id || topicId}\n` +
+      `• 拉黑状态：${blocked ? '🚫 已拉黑' : '✅ 正常'}\n` +
+      `• 验证状态：${verified ? `✅ 已验证（剩余 ${remainHours} 小时）` : '⏳ 未验证 / 已过期'}\n` +
+      `• 连续答错：${Number(state.verify_attempts) || 0} / ${MAX_VERIFY_FAILS} 次（锁定：${locked}）\n` +
+      `• 当前分钟消息数：${recentRate} / ${MAX_MESSAGES_PER_MINUTE}\n` +
+      `• 最近活跃时间：${lastActiveStr}\n` +
+      `• 当前验证模式：${formatVerifyModeLabel(verifyMode)}`;
+    await sendMessageToTopic(topicId, summary);
+  }
+
+  async function blockUser(targetChatId) {
+    await D1.prepare(
+      `INSERT INTO user_states (chat_id, is_blocked) VALUES (?, 1)
+       ON CONFLICT(chat_id) DO UPDATE SET is_blocked = 1`
+    ).bind(targetChatId).run();
+  }
+
+  async function unblockUser(targetChatId) {
+    await D1.prepare(
+      `INSERT INTO user_states (chat_id, is_blocked, is_first_verification, verify_attempts, verify_locked_until)
+       VALUES (?, 0, 1, 0, NULL)
+       ON CONFLICT(chat_id) DO UPDATE SET
+         is_blocked = 0,
+         is_first_verification = 1,
+         verify_attempts = 0,
+         verify_locked_until = NULL`
+    ).bind(targetChatId).run();
+  }
+
+  async function resetUserVerification(targetChatId) {
+    await D1.prepare(
+      `INSERT INTO user_states (chat_id, is_verified, verified_expiry, verification_code, code_expiry, verify_token, verify_attempts, verify_locked_until, is_verifying)
+       VALUES (?, 0, NULL, NULL, NULL, NULL, 0, NULL, 0)
+       ON CONFLICT(chat_id) DO UPDATE SET
+         is_verified = 0,
+         verified_expiry = NULL,
+         verification_code = NULL,
+         code_expiry = NULL,
+         verify_token = NULL,
+         verify_attempts = 0,
+         verify_locked_until = NULL,
+         is_verifying = 0`
+    ).bind(targetChatId).run();
+  }
+
+  async function deleteUserData(targetChatId) {
+    userInfoCache.delete(String(targetChatId));
+    await D1.batch([
+      D1.prepare('DELETE FROM user_states WHERE chat_id = ?').bind(targetChatId),
+      D1.prepare('DELETE FROM message_rates WHERE chat_id = ?').bind(targetChatId),
+      D1.prepare('DELETE FROM chat_topic_mappings WHERE chat_id = ?').bind(targetChatId)
+    ]);
+  }
+
+  // ───────────────────────── 私聊用户 → 群组话题 ─────────────────────────
+  async function onPrivateMessage(message, chatId) {
+    if (message.from?.is_bot) return;
+    if (SERVICE_KEYS.some((k) => k in message) || !CONTENT_KEYS.some((k) => message[k] != null)) {
+      return;
+    }
+
+    const msgText = message.text || '';
+    const isStart = /^\/start(@\w+)?(\s|$)/.test(msgText);
+    const state = await getState(chatId);
+    const rateCount = await bumpMessageRate(chatId);
+
+    // 1) 黑名单拦截（每分钟最多提示 3 次，防止黑名单用户刷屏消耗配额）
+    if (asBool(state.is_blocked)) {
+      if (rateCount <= 3) {
+        await sendMessageToUser(chatId, '您已被拉黑，无法发送消息。请联系管理员解除拉黑。');
+      }
+      return;
+    }
+
+    // 2) 人机验证与防刷限流检查
+    const verificationEnabled = (await getSetting('verification_enabled')) !== 'false';
+    if (verificationEnabled) {
+      const sec = nowSec();
+      const isVerified = asBool(state.is_verified) && state.verified_expiry && sec < Number(state.verified_expiry);
+
+      if (isVerified) {
+        if (rateCount > MAX_MESSAGES_PER_MINUTE) {
+          await D1.prepare(
+            'UPDATE user_states SET is_verified = 0, verified_expiry = NULL WHERE chat_id = ?'
+          ).bind(chatId).run();
+          await sendMessageToUser(chatId, '您发送消息过于频繁，请重新完成人机验证后再试。');
+          await issueChallenge(chatId, { force: true });
+          return;
+        }
+      } else {
+        // 未验证用户刷屏保护：超出每分钟 10 次直接静默丢弃
+        if (rateCount > Math.min(MAX_MESSAGES_PER_MINUTE, UNVERIFIED_MAX_PER_MIN)) {
+          return;
+        }
+        const preview = !isStart ? sanitizePreviewText(msgText || message.caption || '') : '';
+        const status = await issueChallenge(chatId, {
+          force: isStart && rateCount <= 5,
+          previewText: preview
+        });
+        if (status === 'pending') {
+          const hint = preview
+            ? `请先完成上方的验证后再发送消息（刚才的「${preview}」暂未转发）。如果看不到验证消息，请发送 /start 重新获取。`
+            : '请先完成上方的验证后再发送消息。如果看不到验证消息，请发送 /start 重新获取。';
+          await sendMessageToUser(chatId, hint);
+        }
+        return;
+      }
+    } else if (rateCount > MAX_MESSAGES_PER_MINUTE) {
+      if (rateCount === MAX_MESSAGES_PER_MINUTE + 1) {
+        await sendMessageToUser(chatId, '您发送消息过于频繁，请稍后再试。');
+      }
+      return;
+    }
+
+    // 3) 已验证（或免验证）用户的 /start 命令处理
+    if (isStart) {
+      if ((await bumpStartRate(chatId)) > 1) {
+        await sendMessageToUser(chatId, '您发送 /start 命令过于频繁，请稍后再试！');
+        return;
+      }
+      const header = await getVerificationSuccessHeader();
+      const welcome = header
+        ? `${header}\n你好，欢迎使用私聊机器人，现在发送信息吧！`
+        : '你好，欢迎使用私聊机器人，现在发送信息吧！';
+      await sendMessageToUser(chatId, welcome);
+      const userInfo = await getUserInfo(chatId, message.from);
+      await getOrCreateTopic(chatId, userInfo);
+      return;
+    }
+
+    // 4) 转发用户消息至对应群话题
+    await forwardToTopic(chatId, message);
+  }
+
+  function classifyTopicError(description) {
+    const d = String(description || '').toLowerCase();
+    if (d.includes('topic_closed')) return 'closed';
+    if (
+      d.includes('thread not found') ||
+      d.includes('topic_deleted') ||
+      d.includes('topic_id_invalid') ||
+      d.includes('message thread')
+    ) {
+      return 'gone';
+    }
+    return 'fail';
+  }
+
+  // 向目标话题发送文本并校验是否真实落入该话题，彻底根治话题被删后 Telegram 静默将消息投递到 General 的顽疾 (Issue #13)
+  async function sendTextChecked(topicId, textBody, verifyRouting, extra = {}) {
+    const res = await sendMessageToTopic(topicId, textBody, extra);
+    if (!res.ok) {
+      const kind = classifyTopicError(res.description);
+      if (kind === 'fail') {
+        console.error('sendMessageToTopic failed:', res.description);
+      }
+      return kind;
+    }
+    if (verifyRouting && routingThreadCheckEnabled && Number(res.result?.message_thread_id) !== Number(topicId)) {
+      await deleteMessage(GROUP_ID, res.result?.message_id);
+      return 'gone';
+    }
+    return 'ok';
+  }
+
+  // 媒体/相册并发安全探针：使用分布式锁确保同一相册多图并发时仅发 1 条探针，且在探针确认话题存活前不会把其余图片漏进 General
+  async function verifyTopicForMedia(chatId, mapping, nickname) {
+    const { topicId } = mapping;
+    if (!routingThreadCheckEnabled) return { status: 'ok', probed: false };
+    if (nowSec() - (Number(mapping.verified_at) || 0) <= PROBE_INTERVAL_SECONDS) {
+      return { status: 'ok', probed: false };
+    }
+
+    const lockName = `probe:${chatId}`;
+    const owner = randHex(8);
+    for (let i = 0; i < 10; i++) {
+      if (await acquireLock(lockName, owner, 8000)) {
+        try {
+          const freshMap = await getMapping(chatId);
+          if (!freshMap || freshMap.topicId !== String(topicId)) {
+            return { status: 'gone', probed: false };
+          }
+          if (nowSec() - (Number(freshMap.verified_at) || 0) <= PROBE_INTERVAL_SECONDS) {
+            return { status: 'ok', probed: false };
+          }
+          const probeStatus = await sendTextChecked(topicId, `📎 ${nickname}:`, true, { disable_notification: true });
+          if (probeStatus === 'ok') {
+            const ts = nowSec();
+            await D1.prepare(
+              'UPDATE chat_topic_mappings SET verified_at = ?, last_active = ? WHERE chat_id = ? AND topic_id = ?'
+            ).bind(ts, ts, chatId, String(topicId)).run();
+            return { status: 'ok', probed: true };
+          }
+          return { status: probeStatus, probed: true };
+        } finally {
+          await releaseLock(lockName, owner);
+        }
+      }
+      await sleep(120 + i * 80);
+      const afterWait = await getMapping(chatId);
+      if (!afterWait || afterWait.topicId !== String(topicId)) {
+        return { status: 'gone', probed: false };
+      }
+      if (nowSec() - (Number(afterWait.verified_at) || 0) <= PROBE_INTERVAL_SECONDS) {
+        return { status: 'ok', probed: false };
+      }
+    }
+    return { status: 'ok', probed: false };
+  }
+
+  async function forwardToTopic(chatId, message) {
+    const userInfo = await getUserInfo(chatId, message.from);
+    const nickname = userInfo.nickname || userInfo.username;
+    const rawText = message.text || '';
+    const formattedText = rawText ? `${nickname}:\n${rawText}` : '';
+    const isSendablePlainText = !!rawText && formattedText.length <= 4000;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const mapping = await getOrCreateTopic(chatId, userInfo);
+      if (!mapping) {
+        await sendMessageToUser(chatId, '无法创建话题，请稍后再试或联系管理员。');
+        return;
+      }
+
+      const { topicId, fresh } = mapping;
+      const shouldCheckRouting = !fresh;
+      let status = 'ok';
+      let verifiedNow = fresh;
+
+      if (isSendablePlainText) {
+        status = await sendTextChecked(topicId, formattedText, shouldCheckRouting);
+        if (status === 'ok') verifiedNow = true;
+      } else {
+        if (shouldCheckRouting) {
+          const probeRes = await verifyTopicForMedia(chatId, mapping, nickname);
+          status = probeRes.status;
+          if (probeRes.probed && status === 'ok') verifiedNow = true;
+        }
+        if (status === 'ok') {
+          let copyRes = await tg('copyMessage', {
+            chat_id: GROUP_ID,
+            from_chat_id: message.chat.id,
+            message_id: message.message_id,
+            message_thread_id: Number(topicId)
+          });
+          if (!copyRes.ok && /can't be copied|message to copy|poll|dice|story|game/i.test(copyRes.description || '')) {
+            // 骰子、测验投票、动态等不支持 copyMessage 的特殊消息自动回退为 forwardMessage
+            copyRes = await tg('forwardMessage', {
+              chat_id: GROUP_ID,
+              from_chat_id: message.chat.id,
+              message_id: message.message_id,
+              message_thread_id: Number(topicId)
+            });
+          }
+          if (!copyRes.ok) {
+            status = classifyTopicError(copyRes.description);
+            if (status === 'fail') {
+              console.error('copyMessage to topic failed:', redact(copyRes.description));
+            }
+          }
+        }
+      }
+
+      if (status === 'ok') {
+        const ts = nowSec();
+        if (verifiedNow) {
+          await D1.prepare(
+            'UPDATE chat_topic_mappings SET last_active = ?, verified_at = ? WHERE chat_id = ? AND topic_id = ?'
+          ).bind(ts, ts, chatId, String(topicId)).run();
+        } else {
+          await D1.prepare(
+            'UPDATE chat_topic_mappings SET last_active = ? WHERE chat_id = ? AND topic_id = ?'
+          ).bind(ts, chatId, String(topicId)).run();
+        }
+        return;
+      }
+
+      if (status === 'closed') {
+        const reopen = await tg('reopenForumTopic', {
+          chat_id: GROUP_ID,
+          message_thread_id: Number(topicId)
+        });
+        if (reopen.ok) continue;
+        break;
+      }
+
+      if (status === 'gone') {
+        await D1.prepare(
+          'DELETE FROM chat_topic_mappings WHERE chat_id = ? AND topic_id = ?'
+        ).bind(chatId, String(topicId)).run();
+        continue;
+      }
+
+      break;
+    }
+
+    await sendMessageToUser(chatId, '消息转发失败，请稍后再试或联系管理员。');
+  }
+
+  async function getUserInfo(chatId, fromObj = null) {
+    const cached = userInfoCache.get(chatId);
+    if (cached) return cached;
+
+    const data = await tg('getChat', { chat_id: chatId });
+    if (!data.ok) {
+      // getChat 失败时尝试利用 message.from 兜底，且不写入长期缓存以便后续自动恢复
+      if (fromObj && (fromObj.first_name || fromObj.username)) {
+        const rawFromName = fromObj.first_name
+          ? `${fromObj.first_name}${fromObj.last_name ? ' ' + fromObj.last_name : ''}`
+          : '';
+        const fallbackNick = sanitizeTopicTitle(rawFromName, fromObj.username || `User_${chatId}`);
+        return {
+          id: fromObj.id || chatId,
+          username: fromObj.username || `User_${chatId}`,
+          rawUsername: fromObj.username || null,
+          nickname: fallbackNick
+        };
+      }
+      return {
+        id: chatId,
+        username: `User_${chatId}`,
+        rawUsername: null,
+        nickname: `User_${chatId}`
+      };
+    }
+
+    const r = data.result || {};
+    const rawName = r.first_name ? `${r.first_name}${r.last_name ? ' ' + r.last_name : ''}` : '';
+    const nickname = sanitizeTopicTitle(rawName, r.username || `User_${chatId}`);
+    const info = {
+      id: r.id || chatId,
+      username: r.username || `User_${chatId}`,
+      rawUsername: r.username || null,
+      nickname
+    };
+    userInfoCache.set(chatId, info, 10 * 60 * 1000);
+    return info;
+  }
+
+  async function getMapping(chatId) {
+    const row = await D1.prepare(
+      'SELECT topic_id, verified_at, last_active FROM chat_topic_mappings WHERE chat_id = ?'
+    ).bind(chatId).first();
+    return row
+      ? {
+          topicId: String(row.topic_id),
+          verified_at: row.verified_at,
+          last_active: row.last_active,
+          fresh: false
+        }
+      : null;
+  }
+
+  // 跨实例安全的话题获取与创建（D1 分布式锁保证同一用户高并发多消息绝不重复创建两个话题）
+  async function getOrCreateTopic(chatId, userInfo) {
+    let mapping = await getMapping(chatId);
+    if (mapping) return mapping;
+
+    const lockName = `topic:${chatId}`;
+    const owner = randHex(8);
+    for (let i = 0; i < 15; i++) {
+      if (await acquireLock(lockName, owner, 30000)) {
+        try {
+          mapping = await getMapping(chatId);
+          if (mapping) return mapping;
+
+          const topicId = await createForumTopic(userInfo);
+          if (!topicId) return null;
+
+          const ts = nowSec();
+          await D1.prepare(
+            'INSERT OR REPLACE INTO chat_topic_mappings (chat_id, topic_id, last_active, verified_at) VALUES (?, ?, ?, ?)'
+          ).bind(chatId, String(topicId), ts, ts).run();
+
+          return {
+            topicId: String(topicId),
+            verified_at: ts,
+            last_active: ts,
+            fresh: true
+          };
+        } finally {
+          await releaseLock(lockName, owner);
+        }
+      }
+
+      await sleep(Math.min(200 + i * 150, 1000));
+      mapping = await getMapping(chatId);
+      if (mapping) return mapping;
+    }
+    return null;
+  }
+
+  async function createForumTopic(userInfo) {
+    const nickname = userInfo.nickname || userInfo.username;
+    const fallbackTitle = `User_${userInfo.id}`;
+    const title = sanitizeTopicTitle(nickname, fallbackTitle);
+
+    let created = await tg('createForumTopic', { chat_id: GROUP_ID, name: title });
+    if (!created.ok && title !== fallbackTitle && /topic_title_empty/i.test(created.description || '')) {
+      created = await tg('createForumTopic', { chat_id: GROUP_ID, name: fallbackTitle });
+    }
+    if (!created.ok || !created.result?.message_thread_id) {
+      console.error('createForumTopic failed:', created.description);
+      return null;
+    }
+
+    const topicId = created.result.message_thread_id;
+    const formattedTime = new Date(nowMs()).toISOString().replace('T', ' ').substring(0, 19);
+    const displayUsername = userInfo.rawUsername ? `@${userInfo.rawUsername}` : '无';
+    const notificationFooter = await getNotificationContent();
+    const cardText =
+      `昵称: ${nickname}\n` +
+      `用户名: ${displayUsername}\n` +
+      `UserID: ${userInfo.id}\n` +
+      `发起时间: ${formattedTime}\n\n` +
+      `${notificationFooter}`;
+
+    const pinned = await sendMessageToTopic(topicId, cardText);
+    if (pinned.ok && pinned.result?.message_id) {
+      // 自适应路由检测校准：若服务端对新建话题首条消息不回传 message_thread_id，则自动停用该字段比对以防误判删话题
+      if (Number(pinned.result?.message_thread_id) !== Number(topicId) && routingThreadCheckEnabled) {
+        routingThreadCheckEnabled = false;
+        console.error('sendMessage result lacks message_thread_id; automatic thread routing check disabled');
+      }
+      await tg('pinChatMessage', {
+        chat_id: GROUP_ID,
+        message_id: pinned.result.message_id,
+        message_thread_id: Number(topicId),
+        disable_notification: true
+      });
+    }
+
+    return topicId;
+  }
+
+  // ───────────────────────── 人机验证下发、原子核销与三种验证模式实现 ─────────────────────────
+  async function issueChallenge(chatId, { force = false, previewText = '' } = {}) {
+    const sec = nowSec();
+    const token = randHex(16);
+    const expiry = sec + CHALLENGE_TTL_SECONDS;
+    const mode = await getEffectiveVerifyMode();
+
+    let buttonChallenge = null;
+    let storedSecretCode = null;
+    if (mode === 'button') {
+      buttonChallenge = buildHumanChallenge();
+      storedSecretCode = `idx:${buttonChallenge.correctIndex}`;
+    } else if (mode === 'image') {
+      storedSecretCode = generateCaptchaCode(5);
+    }
+
+    const forceFlag = force ? 1 : 0;
+    const claimRes = await D1.batch([
+      D1.prepare(
+        `INSERT OR IGNORE INTO user_states (chat_id, is_blocked, is_verified, is_first_verification, is_verifying, verify_attempts)
+         VALUES (?, 0, 0, 1, 0, 0)`
+      ).bind(chatId),
+      D1.prepare(
+        'SELECT is_blocked, last_verification_message_id, verify_locked_until FROM user_states WHERE chat_id = ?'
+      ).bind(chatId),
+      D1.prepare(
+        `UPDATE user_states
+         SET verify_token = ?, verification_code = ?, code_expiry = ?, is_verifying = 1
+         WHERE chat_id = ?
+           AND is_blocked NOT IN (1, '1', 'true', 'TRUE')
+           AND (verify_locked_until IS NULL OR verify_locked_until <= ?)
+           AND (? = 1 OR verify_token IS NULL OR code_expiry IS NULL OR code_expiry <= ?)`
+      ).bind(token, storedSecretCode, expiry, chatId, sec, forceFlag, sec)
+    ]);
+
+    const prevState = claimRes[1]?.results?.[0] || null;
+    const wonClaim = (claimRes[2]?.meta?.changes || 0) === 1;
+
+    if (!wonClaim) {
+      if (prevState && asBool(prevState.is_blocked)) {
+        return 'blocked';
+      }
+      if (prevState && prevState.verify_locked_until && Number(prevState.verify_locked_until) > sec) {
+        const remainMins = Math.max(1, Math.ceil((Number(prevState.verify_locked_until) - sec) / 60));
+        await sendMessageToUser(chatId, `验证失败次数过多，请 ${remainMins} 分钟后再试。`);
+        return 'locked';
+      }
+      return 'pending';
+    }
+
+    if (prevState?.last_verification_message_id) {
+      await deleteMessage(chatId, prevState.last_verification_message_id);
+    }
+
+    const previewNotice = previewText
+      ? `（刚才发送的「${previewText}」暂未转发，请验证通过后重新发送）\n`
+      : '';
+    const webBase = BASE_URL || origin;
+
+    let promptBody;
+    let replyMarkup;
+
+    if (mode === 'turnstile') {
+      promptBody =
+        `🔐 请先点击下方按钮，在网页中完成人机验证（5 分钟内有效）。\n${previewNotice}` +
+        `验证完成后即可直接返回发送消息。`;
+      replyMarkup = {
+        inline_keyboard: [[{ text: '🔐 点击进行人机验证', url: `${webBase}/verify?t=${token}` }]]
+      };
+    } else if (mode === 'image') {
+      promptBody =
+        `🖼️ 请先点击下方按钮，打开网页输入图形验证码完成验证（5 分钟内有效）。\n${previewNotice}` +
+        `验证完成后即可直接返回发送消息。`;
+      replyMarkup = {
+        inline_keyboard: [[{ text: '🖼️ 点击打开图形验证码', url: `${webBase}/verify?t=${token}` }]]
+      };
+    } else {
+      promptBody =
+        `🛡️ 请先完成人机验证后再发送消息（5 分钟内有效）。\n${previewNotice}` +
+        `${buttonChallenge.prompt}（点击下方按钮完成验证）`;
+      // callback_data 仅包含一次性随机 token 与选项序号 0..3，绝不暴露答案或对错标记
+      const rowButtons = buttonChallenge.options.map((label, idx) => ({
+        text: String(label),
+        callback_data: `v:${token}:${idx}`
+      }));
+      replyMarkup = {
+        inline_keyboard: [rowButtons]
+      };
+    }
+
+    const sent = await sendMessageToUser(chatId, promptBody, { reply_markup: replyMarkup });
+    if (sent.ok && sent.result?.message_id) {
+      await D1.prepare(
+        'UPDATE user_states SET last_verification_message_id = ? WHERE chat_id = ? AND verify_token = ?'
+      ).bind(String(sent.result.message_id), chatId, token).run();
+      return 'issued';
+    }
+
+    // 发送失败时立即回滚占位，避免用户卡在“待验证”状态无法重试
+    await D1.prepare(
+      `UPDATE user_states
+       SET verify_token = NULL, verification_code = NULL, code_expiry = NULL, is_verifying = 0
+       WHERE chat_id = ? AND verify_token = ?`
+    ).bind(chatId, token).run();
+    console.error('Failed to send verification challenge:', sent.description);
+    return 'error';
+  }
+
+  // 在 D1 单事务中原子消费一次性 token：并发多次点击或重放只有第一次能成功拿到记录
+  async function consumeVerifyToken(token, expectedChatId = null) {
+    const sec = nowSec();
+    if (expectedChatId) {
+      const res = await D1.batch([
+        D1.prepare(
+          `SELECT chat_id, verification_code, verify_attempts, last_verification_message_id
+           FROM user_states
+           WHERE chat_id = ? AND verify_token = ? AND code_expiry > ? AND verification_code IS NOT NULL`
+        ).bind(expectedChatId, token, sec),
+        D1.prepare(
+          `UPDATE user_states
+           SET verify_token = NULL
+           WHERE chat_id = ? AND verify_token = ? AND code_expiry > ? AND verification_code IS NOT NULL`
+        ).bind(expectedChatId, token, sec)
+      ]);
+      if ((res[1]?.meta?.changes || 0) !== 1) return null;
+      return res[0]?.results?.[0] || null;
+    }
+
+    const res = await D1.batch([
+      D1.prepare(
+        `SELECT chat_id, verification_code, verify_attempts, last_verification_message_id
+         FROM user_states
+         WHERE verify_token = ? AND code_expiry > ?`
+      ).bind(token, sec),
+      D1.prepare(
+        `UPDATE user_states
+         SET verify_token = NULL
+         WHERE verify_token = ? AND code_expiry > ?`
+      ).bind(token, sec)
+    ]);
+    if ((res[1]?.meta?.changes || 0) !== 1) return null;
+    return res[0]?.results?.[0] || null;
+  }
+
+  async function markVerified(chatId) {
+    const verifiedUntil = nowSec() + VERIFIED_TTL_SECONDS;
+    const windowMs = nowMs();
+    await D1.batch([
+      D1.prepare(
+        `INSERT INTO user_states (chat_id, is_blocked, is_verified, verified_expiry, is_first_verification, is_verifying, verify_attempts)
+         VALUES (?, 0, 1, ?, 0, 0, 0)
+         ON CONFLICT(chat_id) DO UPDATE SET
+           is_verified = 1,
+           verified_expiry = ?,
+           verification_code = NULL,
+           code_expiry = NULL,
+           verify_token = NULL,
+           verify_attempts = 0,
+           verify_locked_until = NULL,
+           last_verification_message_id = NULL,
+           is_first_verification = 0,
+           is_verifying = 0`
+      ).bind(chatId, verifiedUntil, verifiedUntil),
+      D1.prepare(
+        `INSERT INTO message_rates (chat_id, message_count, window_start)
+         VALUES (?, 0, ?)
+         ON CONFLICT(chat_id) DO UPDATE SET message_count = 0, window_start = ?`
+      ).bind(chatId, windowMs, windowMs)
+    ]);
+  }
+
+  async function onVerifiedSuccess(chatId) {
+    const header = await getVerificationSuccessHeader();
+    const textBody = header
+      ? `✅ 验证成功！\n${header}\n你好，欢迎使用私聊机器人，现在可以发送消息了。`
+      : '✅ 验证成功！\n你好，欢迎使用私聊机器人，现在可以发送消息了。';
+    await sendMessageToUser(chatId, textBody);
+    const info = await getUserInfo(chatId);
+    await getOrCreateTopic(chatId, info);
+  }
+
+  // Telegram 内联按钮验证回调处理 (Issues #5, #11, #14)
+  async function handleVerifyCallback(cb) {
+    const chatId = String(cb.message?.chat?.id ?? '');
+    const msgId = cb.message?.message_id;
+    const parts = String(cb.data || '').split(':');
+    let answered = false;
+
+    const ack = async (notice, alert = false) => {
+      answered = true;
+      await answerCb(cb.id, notice, alert);
+    };
+
+    try {
+      const mode = await getEffectiveVerifyMode();
+      if (mode !== 'button') {
+        await ack('验证方式已更新，请重新发送消息获取最新验证链接', true);
+        if (chatId && msgId) await deleteMessage(chatId, msgId);
+        return;
+      }
+
+      if (
+        !chatId ||
+        String(cb.from?.id ?? '') !== chatId ||
+        parts.length !== 3 ||
+        !/^[a-f0-9]{32}$/.test(parts[1]) ||
+        !/^-?\d{1,6}$/.test(parts[2])
+      ) {
+        await ack();
+        return;
+      }
+
+      const [, token, selectedChoice] = parts;
+      const consumed = await consumeVerifyToken(token, chatId);
+
+      if (!consumed) {
+        const cur = await D1.prepare(
+          'SELECT verify_token, code_expiry, is_verified, verified_expiry FROM user_states WHERE chat_id = ?'
+        ).bind(chatId).first();
+        const sec = nowSec();
+
+        if (cur && asBool(cur.is_verified) && Number(cur.verified_expiry) > sec) {
+          await ack('您已通过验证');
+          await deleteMessage(chatId, msgId);
+          return;
+        }
+        if (cur && cur.verify_token && Number(cur.code_expiry) > sec) {
+          await ack('该验证按钮已失效，请使用最新一条验证消息', true);
+          await deleteMessage(chatId, msgId);
+          return;
+        }
+        await ack('验证码已过期，已为您发送新的验证');
+        await deleteMessage(chatId, msgId);
+        await issueChallenge(chatId);
+        return;
+      }
+
+      const storedCode = String(consumed.verification_code || '');
+      const isCorrect = storedCode.startsWith('idx:')
+        ? `idx:${selectedChoice}` === storedCode
+        : selectedChoice === storedCode;
+
+      if (isCorrect) {
+        await ack('✅ 验证成功');
+        await deleteMessage(chatId, msgId);
+        await markVerified(chatId);
+        await onVerifiedSuccess(chatId);
+        return;
+      }
+
+      const fails = (Number(consumed.verify_attempts) || 0) + 1;
+      await deleteMessage(chatId, msgId);
+
+      if (fails >= MAX_VERIFY_FAILS) {
+        await D1.prepare(
+          `UPDATE user_states
+           SET verify_attempts = 0, verify_locked_until = ?, is_verifying = 0, verification_code = NULL, code_expiry = NULL
+           WHERE chat_id = ?`
+        ).bind(nowSec() + FAIL_LOCK_SECONDS, chatId).run();
+        await ack('答错次数过多，请稍后再试', true);
+        await sendMessageToUser(chatId, `验证失败次数过多，请 ${FAIL_LOCK_SECONDS / 60} 分钟后再试。`);
+        return;
+      }
+
+      await D1.prepare('UPDATE user_states SET verify_attempts = ? WHERE chat_id = ?').bind(fails, chatId).run();
+      await ack(`答案错误，还可尝试 ${MAX_VERIFY_FAILS - fails} 次`);
+      await issueChallenge(chatId);
+    } finally {
+      if (!answered) {
+        await answerCb(cb.id);
+      }
+    }
+  }
+
+  // 兼容刚从 1.x 升级时用户点击历史遗留的 `verify_...` 旧按钮：友好提示并自动换发新版验证题，绝不卡死
+  async function handleLegacyV1VerifyCallback(cb) {
+    const chatId = String(cb.message?.chat?.id ?? '');
+    const msgId = cb.message?.message_id;
+    await answerCb(cb.id, '验证系统已升级，已为您生成新验证题');
+    if (chatId && String(cb.from?.id ?? '') === chatId) {
+      if (msgId) await deleteMessage(chatId, msgId);
+      await issueChallenge(chatId, { force: true });
+    }
+  }
+
+  // ───────────────────────── 模式 2：内置零配置 SVG 图形验证码网页处理 ─────────────────────────
+  async function handleImageCaptchaPage(url, method = 'GET') {
+    const token = url.searchParams.get('t') || '';
+    if (!/^[a-f0-9]{32}$/.test(token)) {
+      return htmlCardResponse('链接无效', '<h3>⚠️ 链接无效</h3><p>验证链接格式不正确，请返回 Telegram 重新获取。</p>', 400);
+    }
+
+    const sec = nowSec();
+    const row = await D1.prepare(
+      'SELECT chat_id, verification_code, verify_locked_until FROM user_states WHERE verify_token = ? AND code_expiry > ?'
+    ).bind(token, sec).first();
+
+    if (!row || (row.verify_locked_until && Number(row.verify_locked_until) > sec)) {
+      return htmlCardResponse(
+        '链接已失效',
+        '<h3>⏳ 验证链接已失效</h3><p>请回到 Telegram 重新发送任意消息或 <code>/start</code> 获取新的验证链接。</p>',
+        410
+      );
+    }
+
+    let code = String(row.verification_code || '');
+    // 若用户通过 GET 点击“换一张”或原先模式切换尚未生成图形码，则实时刷新验证码字符（HEAD 预检不修改状态）
+    if (method === 'GET' && (url.searchParams.get('refresh') === '1' || !/^[A-Z0-9]{5}$/.test(code))) {
+      code = generateCaptchaCode(5);
+      const upd = await D1.prepare(
+        'UPDATE user_states SET verification_code = ? WHERE verify_token = ? AND code_expiry > ?'
+      ).bind(code, token, sec).run();
+      if ((upd?.meta?.changes || 0) !== 1) {
+        return htmlCardResponse('链接已失效', '<h3>⏳ 验证链接已失效</h3><p>请回到 Telegram 重新获取。</p>', 410);
+      }
+    }
+
+    const svgGraphic = renderCaptchaSvg(code);
+    return htmlCardResponse(
+      '图形验证码 - 人机验证',
+      `<h3>🛡️ 请输入图形验证码</h3>
+       <p>请输入下方图片中的 5 位字符（不区分大小写）</p>
+       <div style="margin:14px auto">${svgGraphic}</div>
+       <div><a class="sub-link" href="/verify?t=${escapeHtml(token)}&amp;refresh=1">🔄 看不清？点击换一张</a></div>
+       <form id="f" method="POST" action="/verify" onsubmit="if(window._s)return false;window._s=true;">
+         <input type="hidden" name="t" value="${escapeHtml(token)}">
+         <div>
+           <input class="input-box" type="text" name="code" maxlength="5" minlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="5位验证码" required autofocus>
+         </div>
+         <button type="submit">确认提交</button>
+       </form>`
+    );
+  }
+
+  async function handleImageCaptchaPost(request) {
+    const contentLen = Number(request.headers.get('content-length') || 0);
+    if (contentLen > MAX_FORM_BODY_BYTES) {
+      return htmlCardResponse('请求过大', '<p>提交内容超出限制。</p>', 413);
+    }
+
     let form;
-    try { form = await req.formData(); } catch (_) { return htmlResponse('<p>请求无效。</p>', 400); }
-    const token = String(form.get('t') || '');
-    const response = String(form.get('cf-turnstile-response') || '');
-    if (!/^[a-f0-9]{32}$/.test(token)) return htmlResponse('<p>链接无效。</p>', 400);
-    const retryLink = `<p><a href="/verify?t=${escapeHtml(token)}">点击重新验证</a></p>`;
-    if (!response) return htmlResponse(`<p>请先完成人机验证再提交。</p>${retryLink}`, 400);
+    try {
+      form = await request.formData();
+    } catch (_) {
+      return htmlCardResponse('请求无效', '<p>表单格式无效，请刷新重试。</p>', 400);
+    }
 
-    // 先确认 token 仍然有效（不消费），避免对无效 token 调用 siteverify
-    const live = await D1.prepare('SELECT chat_id FROM user_states WHERE verify_token = ? AND code_expiry > ?').bind(token, nowSec()).first();
-    if (!live) return htmlResponse('<p>验证链接已失效或已使用。若 Telegram 中已收到「验证成功」提示，直接返回聊天即可；否则请重新发送消息获取新链接。</p>', 410);
+    const token = String(form.get('t') || '').trim();
+    const inputCode = String(form.get('code') || '').trim().toUpperCase();
+    if (!/^[a-f0-9]{32}$/.test(token)) {
+      return htmlCardResponse('链接无效', '<p>验证链接无效。</p>', 400);
+    }
 
-    const body = new URLSearchParams({ secret: TURNSTILE_SECRET, response, idempotency_key: crypto.randomUUID() });
-    const ip = req.headers.get('CF-Connecting-IP');
-    if (ip) body.set('remoteip', ip);
-    let result;
+    const retryLink = `<p><a class="btn" href="/verify?t=${escapeHtml(token)}">重新输入</a></p>`;
+    if (!/^[A-Z0-9]{4,8}$/.test(inputCode)) {
+      return htmlCardResponse('请输入验证码', `<p>请输入图片中的 5 位字母或数字。</p>${retryLink}`, 400);
+    }
+
+    const sec = nowSec();
+    const row = await D1.prepare(
+      `SELECT chat_id, verification_code, verify_attempts, last_verification_message_id, verify_locked_until
+       FROM user_states WHERE verify_token = ? AND code_expiry > ?`
+    ).bind(token, sec).first();
+
+    if (!row || !row.verification_code || (row.verify_locked_until && Number(row.verify_locked_until) > sec)) {
+      return htmlCardResponse(
+        '链接已失效',
+        '<p>验证链接已失效或已使用。若 Telegram 中已收到「验证成功」提示，直接返回聊天即可；否则请重新发送消息获取新链接。</p>',
+        410
+      );
+    }
+
+    if (timingSafeEqual(inputCode, String(row.verification_code).toUpperCase())) {
+      const consumed = await consumeVerifyToken(token, String(row.chat_id));
+      if (!consumed) {
+        return htmlCardResponse('链接已使用', '<p>该验证链接已完成核销，请直接返回 Telegram 聊天。</p>', 410);
+      }
+      await markVerified(consumed.chat_id);
+      bg((async () => {
+        await deleteMessage(consumed.chat_id, consumed.last_verification_message_id);
+        await onVerifiedSuccess(consumed.chat_id);
+      })());
+      return htmlCardResponse('验证成功', '<h3>✅ 验证成功</h3><p>请回到 Telegram 继续发送消息。</p>', 200);
+    }
+
+    // 验证码输入错误：原子递增错误次数并立即更换新图形码，防止同一张图片被脚本反复穷举
+    const fails = (Number(row.verify_attempts) || 0) + 1;
+    if (fails >= MAX_VERIFY_FAILS) {
+      await D1.prepare(
+        `UPDATE user_states
+         SET verify_token = NULL, verification_code = NULL, code_expiry = NULL, is_verifying = 0,
+             verify_attempts = 0, verify_locked_until = ?
+         WHERE chat_id = ? AND verify_token = ?`
+      ).bind(sec + FAIL_LOCK_SECONDS, row.chat_id, token).run();
+
+      bg((async () => {
+        await deleteMessage(row.chat_id, row.last_verification_message_id);
+        await sendMessageToUser(row.chat_id, `验证失败次数过多，请 ${FAIL_LOCK_SECONDS / 60} 分钟后再试。`);
+      })());
+
+      return htmlCardResponse(
+        '验证暂时锁定',
+        `<h3>🚫 错误次数过多</h3><p>您已连续输入错误 ${MAX_VERIFY_FAILS} 次，请 ${FAIL_LOCK_SECONDS / 60} 分钟后回到 Telegram 重试。</p>`,
+        429
+      );
+    }
+
+    const rotatedCode = generateCaptchaCode(5);
+    await D1.prepare(
+      'UPDATE user_states SET verify_attempts = ?, verification_code = ? WHERE chat_id = ? AND verify_token = ?'
+    ).bind(fails, rotatedCode, row.chat_id, token).run();
+
+    return htmlCardResponse(
+      '验证码错误',
+      `<h3>❌ 验证码不正确</h3><p>还剩余 <b>${MAX_VERIFY_FAILS - fails}</b> 次机会，验证码已自动刷新。</p>${retryLink}`,
+      403
+    );
+  }
+
+  // ───────────────────────── 模式 3：Cloudflare Turnstile 网页人机验证处理 ─────────────────────────
+  async function handleTurnstilePage(url) {
+    const token = url.searchParams.get('t') || '';
+    if (!/^[a-f0-9]{32}$/.test(token)) {
+      return htmlCardResponse('链接无效', '<p>链接无效。</p>', 400);
+    }
+    const row = await D1.prepare(
+      'SELECT chat_id FROM user_states WHERE verify_token = ? AND code_expiry > ?'
+    ).bind(token, nowSec()).first();
+
+    if (!row) {
+      return htmlCardResponse('链接已失效', '<p>验证链接已失效，请回到 Telegram 重新发送消息获取新的验证。</p>', 410);
+    }
+
+    return htmlCardResponse(
+      '人机验证',
+      `<h3>🔐 请完成人机验证</h3>
+       <p>通过下方安全检测后将自动提交</p>
+       <form id="f" method="POST" action="/verify" onsubmit="if(window._s)return false;window._s=true;">
+         <input type="hidden" name="t" value="${escapeHtml(token)}">
+         <div style="display:flex;justify-content:center;margin:16px 0">
+           <div class="cf-turnstile" data-sitekey="${escapeHtml(TURNSTILE_SITE_KEY)}" data-callback="ctt_done"></div>
+         </div>
+         <p id="err" style="display:none;color:#dc2626;font-size:14px">验证组件加载失败，请检查网络或关闭广告拦截插件后刷新重试。</p>
+         <button type="submit">提交验证</button>
+       </form>
+       <script>function ctt_done(){var f=document.getElementById('f');if(!window._s&&f){window._s=true;f.submit();}}</script>
+       <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer onerror="document.getElementById('err').style.display='block'"></script>`
+    );
+  }
+
+  async function handleTurnstilePost(request) {
+    const contentLen = Number(request.headers.get('content-length') || 0);
+    if (contentLen > MAX_FORM_BODY_BYTES) {
+      return htmlCardResponse('请求过大', '<p>提交数据过大。</p>', 413);
+    }
+
+    let form;
+    try {
+      form = await request.formData();
+    } catch (_) {
+      return htmlCardResponse('请求无效', '<p>请求无效。</p>', 400);
+    }
+
+    const token = String(form.get('t') || '').trim();
+    const cfResponse = sliceCodePoints(String(form.get('cf-turnstile-response') || '').trim(), 4096);
+    if (!/^[a-f0-9]{32}$/.test(token)) {
+      return htmlCardResponse('链接无效', '<p>链接无效。</p>', 400);
+    }
+
+    const retryLink = `<p><a class="btn" href="/verify?t=${escapeHtml(token)}">点击重新验证</a></p>`;
+    if (!cfResponse) {
+      return htmlCardResponse('请完成验证', `<p>请先勾选完成人机验证再提交。</p>${retryLink}`, 400);
+    }
+
+    const live = await D1.prepare(
+      'SELECT chat_id FROM user_states WHERE verify_token = ? AND code_expiry > ?'
+    ).bind(token, nowSec()).first();
+
+    if (!live) {
+      return htmlCardResponse(
+        '链接已失效',
+        '<p>验证链接已失效或已使用。若 Telegram 中已收到「验证成功」提示，直接返回聊天即可；否则请重新发送消息获取新链接。</p>',
+        410
+      );
+    }
+
+    const verifyBody = new URLSearchParams({
+      secret: TURNSTILE_SECRET,
+      response: cfResponse,
+      idempotency_key: crypto.randomUUID()
+    });
+    const clientIp = request.headers.get('CF-Connecting-IP');
+    if (clientIp) verifyBody.set('remoteip', clientIp);
+
+    let verifyJson = null;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
     try {
-      const r = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body, signal: controller.signal });
-      result = await r.json();
+      const verifyRes = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+        method: 'POST',
+        body: verifyBody,
+        signal: controller.signal
+      });
+      verifyJson = await verifyRes.json();
     } catch (_) {
-      return htmlResponse(`<p>验证服务暂时不可用，请稍后重试。</p>${retryLink}`, 503);
+      return htmlCardResponse('服务暂时不可用', `<p>验证服务连接超时，请稍后重试。</p>${retryLink}`, 503);
     } finally {
       clearTimeout(timer);
     }
-    if (!result || !result.success) return htmlResponse(`<p>验证失败，请重试。</p>${retryLink}`, 403);
 
-    // 原子消费 token：并发重复提交只有一个成功
-    const row = await D1.prepare(
-      'UPDATE user_states SET verify_token = NULL WHERE verify_token = ? AND code_expiry > ? RETURNING chat_id, last_verification_message_id'
-    ).bind(token, nowSec()).first();
-    if (!row) return htmlResponse('<p>验证链接已失效或已使用。若 Telegram 中已收到「验证成功」提示，直接返回聊天即可；否则请重新发送消息获取新链接。</p>', 410);
+    if (!verifyJson || !verifyJson.success) {
+      return htmlCardResponse('验证未通过', `<p>人机验证未通过，请重试。</p>${retryLink}`, 403);
+    }
 
-    await markVerified(row.chat_id);
+    const consumed = await consumeVerifyToken(token);
+    if (!consumed) {
+      return htmlCardResponse(
+        '链接已使用',
+        '<p>验证链接已失效或已使用。若 Telegram 中已收到「验证成功」提示，直接返回聊天即可；否则请重新发送消息获取新链接。</p>',
+        410
+      );
+    }
+
+    await markVerified(consumed.chat_id);
     bg((async () => {
-      await deleteMessage(row.chat_id, row.last_verification_message_id);
-      await onVerified(row.chat_id);
+      await deleteMessage(consumed.chat_id, consumed.last_verification_message_id);
+      await onVerifiedSuccess(consumed.chat_id);
     })());
-    return htmlResponse('<h3>✅ 验证成功</h3><p>请回到 Telegram 发送消息。</p>');
+
+    return htmlCardResponse('验证成功', '<h3>✅ 验证成功</h3><p>请回到 Telegram 发送消息。</p>', 200);
   }
 
-  // ───────────────────────── 回调（按钮） ─────────────────────────
+  // ───────────────────────── 管理员面板与按钮回调分发 ─────────────────────────
   async function onCallbackQuery(cb) {
-    if (!cb?.id) return;
-    const data = cb.data || '';
-    if (data.startsWith('v:')) { await handleVerifyCallback(cb); return; }
+    if (!cb || !cb.id) return;
+    const data = String(cb.data || '');
 
-    // 其余均为管理员面板操作，只接受来自后台群组的回调
+    if (data.startsWith('v:')) {
+      await handleVerifyCallback(cb);
+      return;
+    }
+
+    if (data.startsWith('verify_')) {
+      await handleLegacyV1VerifyCallback(cb);
+      return;
+    }
+
+    // 管理员面板回调必须来自后台群组
     const chatId = String(cb.message?.chat?.id ?? '');
-    if (chatId !== GROUP_ID) { await answerCb(cb.id); return; }
-    const topicId = cb.message.message_thread_id;
-    const messageId = cb.message.message_id;
+    if (chatId !== GROUP_ID) {
+      await answerCb(cb.id);
+      return;
+    }
 
-    const m = data.match(/^(toggle_verification|toggle_user_raw|check_blocklist|unblock|block|delete_user)_(-?\d+)$/);
-    if (!m) { await answerCb(cb.id, '未知操作'); return; }
-    const [, action, privateChatId] = m;
+    const topicId = cb.message?.message_thread_id;
+    const messageId = cb.message?.message_id;
+    const match = data.match(
+      /^(toggle_verification|toggle_user_raw|cycle_verify_mode|reset_verify|check_blocklist|unblock|block|delete_user)_(-?\d+)$/
+    );
+    if (!match) {
+      await answerCb(cb.id, '未知操作');
+      return;
+    }
 
-    if (!(await checkIfAdmin(cb.from?.id))) { await answerCb(cb.id, '只有管理员可以使用此功能', true); return; }
+    const [, action, privateChatId] = match;
+    if (!(await checkIfAdmin(cb.from?.id))) {
+      await answerCb(cb.id, '只有管理员可以使用此功能', true);
+      return;
+    }
+
     await answerCb(cb.id);
     if (!topicId) return;
 
     if (action === 'block') {
-      await D1.prepare('INSERT INTO user_states (chat_id, is_blocked) VALUES (?, 1) ON CONFLICT(chat_id) DO UPDATE SET is_blocked = 1').bind(privateChatId).run();
+      await blockUser(privateChatId);
       await sendMessageToTopic(topicId, `用户 ${privateChatId} 已被拉黑，消息将不再转发。`);
     } else if (action === 'unblock') {
-      await D1.prepare('INSERT INTO user_states (chat_id, is_blocked, is_first_verification) VALUES (?, 0, 1) ON CONFLICT(chat_id) DO UPDATE SET is_blocked = 0, is_first_verification = 1, verify_locked_until = NULL, verify_attempts = 0').bind(privateChatId).run();
+      await unblockUser(privateChatId);
       await sendMessageToTopic(topicId, `用户 ${privateChatId} 已解除拉黑，消息将继续转发。`);
     } else if (action === 'toggle_verification') {
-      const next = (await getSetting('verification_enabled')) === 'false';
-      await setSetting('verification_enabled', String(next));
-      await sendMessageToTopic(topicId, `验证码功能已${next ? '开启' : '关闭'}。`);
+      const nextEnabled = (await getSetting('verification_enabled')) === 'false';
+      await setSetting('verification_enabled', String(nextEnabled));
+      homeDiagCache = { key: null, exp: 0, report: null };
+      await sendMessageToTopic(topicId, `验证码功能已${nextEnabled ? '开启' : '关闭'}。`);
+    } else if (action === 'cycle_verify_mode') {
+      const currentMode = await getEffectiveVerifyMode();
+      const webAvailable = !!((BASE_URL || origin) && (BASE_URL || origin).startsWith('https://'));
+      const modes = ['button'];
+      if (webAvailable) modes.push('image');
+      if (HAS_TURNSTILE_KEYS) modes.push('turnstile');
+      const nextMode = modes[(modes.indexOf(currentMode) + 1) % modes.length];
+      await setSetting('verify_mode', nextMode);
+      homeDiagCache = { key: null, exp: 0, report: null };
+      await sendMessageToTopic(topicId, `验证模式已切换为：${formatVerifyModeLabel(nextMode)}。`);
+    } else if (action === 'reset_verify') {
+      await resetUserVerification(privateChatId);
+      await sendMessageToTopic(topicId, `用户 ${privateChatId} 的验证状态与错误冷却已重置，下次发消息时将重新验证。`);
     } else if (action === 'check_blocklist') {
-      const rows = await D1.prepare('SELECT chat_id FROM user_states WHERE is_blocked = 1').all();
-      const all = rows.results.map(r => r.chat_id);
-      const list = !all.length
+      const rows = await D1.prepare(
+        `SELECT chat_id FROM user_states WHERE is_blocked IN (1, '1', 'true', 'TRUE')`
+      ).all();
+      const allBlocked = (rows.results || []).map((r) => r.chat_id);
+      const listBody = allBlocked.length === 0
         ? '当前没有被拉黑的用户。'
-        : all.length <= 250
-          ? all.join('\n')
-          : `${all.slice(0, 250).join('\n')}\n...（共 ${all.length} 人，仅显示前 250 人）`;
-      await sendMessageToTopic(topicId, `黑名单列表：\n${list}`);
+        : allBlocked.length <= 250
+          ? allBlocked.join('\n')
+          : `${allBlocked.slice(0, 250).join('\n')}\n...（共 ${allBlocked.length} 人，仅显示前 250 人）`;
+      await sendMessageToTopic(topicId, `黑名单列表：\n${listBody}`);
     } else if (action === 'toggle_user_raw') {
-      const next = (await getSetting('user_raw_enabled')) !== 'true';
-      await setSetting('user_raw_enabled', String(next));
-      await sendMessageToTopic(topicId, `用户端项目链接已${next ? '开启' : '关闭'}。`);
+      const nextRaw = (await getSetting('user_raw_enabled')) !== 'true';
+      await setSetting('user_raw_enabled', String(nextRaw));
+      await sendMessageToTopic(topicId, `用户端 Raw 链接已${nextRaw ? '开启' : '关闭'}。`);
     } else if (action === 'delete_user') {
       await deleteUserData(privateChatId);
       await sendMessageToTopic(topicId, `用户 ${privateChatId} 的状态、消息记录和话题映射已删除，用户需重新发起会话。`);
     }
+
     await sendAdminPanel(topicId, privateChatId, messageId);
   }
 
   async function checkIfAdmin(userId) {
     if (!userId) return false;
     const key = String(userId);
-    const cached = adminCache.get(key);
-    if (cached && cached.exp > nowMs()) return cached.ok;
+    const cached = adminStatusCache.get(key);
+    if (cached !== undefined) return cached;
+
     const data = await tg('getChatMember', { chat_id: GROUP_ID, user_id: userId });
-    if (!data.ok) return false;                      // API 出错时不缓存
-    const ok = data.result.status === 'administrator' || data.result.status === 'creator';
-    adminCache.set(key, { ok, exp: nowMs() + (ok ? 60000 : 10000) });
-    return ok;
+    if (!data.ok) return false;
+
+    const isAdmin = data.result?.status === 'administrator' || data.result?.status === 'creator';
+    adminStatusCache.set(key, isAdmin, isAdmin ? 60 * 1000 : 10 * 1000);
+    return isAdmin;
   }
 
-  async function sendAdminPanel(topicId, privateChatId, messageId) {
-    const verificationEnabled = (await getSetting('verification_enabled')) !== 'false';
-    const userRawEnabled = (await getSetting('user_raw_enabled')) === 'true';
-    const buttons = [
-      [{ text: '拉黑用户', callback_data: `block_${privateChatId}` }, { text: '解除拉黑', callback_data: `unblock_${privateChatId}` }],
-      [{ text: verificationEnabled ? '关闭验证码' : '开启验证码', callback_data: `toggle_verification_${privateChatId}` }, { text: '查询黑名单', callback_data: `check_blocklist_${privateChatId}` }],
-      [{ text: userRawEnabled ? '关闭用户Raw' : '开启用户Raw', callback_data: `toggle_user_raw_${privateChatId}` }, { text: 'GitHub项目', url: REPO_URL }],
-      [{ text: '删除用户', callback_data: `delete_user_${privateChatId}` }]
+  async function sendAdminPanel(topicId, privateChatId, messageIdToDelete) {
+    const [batchRes, verifyMode] = await Promise.all([
+      D1.batch([
+        D1.prepare("SELECT key, value FROM settings WHERE key IN ('verification_enabled', 'user_raw_enabled')"),
+        D1.prepare('SELECT is_blocked, is_verified, verified_expiry, verify_locked_until FROM user_states WHERE chat_id = ?').bind(privateChatId),
+        D1.prepare("SELECT COUNT(*) AS cnt FROM user_states WHERE is_blocked IN (1, '1', 'true', 'TRUE')")
+      ]),
+      getEffectiveVerifyMode()
+    ]);
+
+    const settingsMap = Object.fromEntries((batchRes[0]?.results || []).map((r) => [r.key, r.value]));
+    const userRow = batchRes[1]?.results?.[0] || null;
+    const blockedCountRow = batchRes[2]?.results?.[0] || null;
+
+    const verificationEnabled = settingsMap.verification_enabled !== 'false';
+    const userRawEnabled = settingsMap.user_raw_enabled === 'true';
+    const sec = nowSec();
+    const isBlocked = userRow ? asBool(userRow.is_blocked) : false;
+    const isVerified = userRow ? (asBool(userRow.is_verified) && userRow.verified_expiry && sec < Number(userRow.verified_expiry)) : false;
+    const isLocked = userRow && userRow.verify_locked_until && Number(userRow.verify_locked_until) > sec;
+    const blockedTotal = Number(blockedCountRow?.cnt) || 0;
+
+    const userStatusParts = [
+      isBlocked ? '🚫 已拉黑' : '✅ 正常',
+      isVerified ? '已验证' : (isLocked ? '验证冷却中' : '未验证')
     ];
-    await sendMessageToTopic(topicId, '管理员面板：请选择操作', { reply_markup: { inline_keyboard: buttons } });
-    await deleteMessage(GROUP_ID, messageId);
+
+    const panelText =
+      `🛡️ 管理员面板：请选择操作\n` +
+      `━━━━━━━━━━━━━━\n` +
+      `👤 当前用户：${privateChatId}（${userStatusParts.join(' | ')}）\n` +
+      `🔐 全局验证：${verificationEnabled ? `开启（${formatVerifyModeShort(verifyMode)}）` : '已关闭'}\n` +
+      `🔗 用户 Raw：${userRawEnabled ? '开启' : '关闭'}  |  🚫 黑名单：${blockedTotal} 人`;
+
+    const buttons = [
+      [
+        { text: '拉黑用户', callback_data: `block_${privateChatId}` },
+        { text: '解除拉黑', callback_data: `unblock_${privateChatId}` }
+      ],
+      [
+        { text: verificationEnabled ? '关闭验证码' : '开启验证码', callback_data: `toggle_verification_${privateChatId}` },
+        { text: '查询黑名单', callback_data: `check_blocklist_${privateChatId}` }
+      ],
+      [
+        { text: `验证模式: ${formatVerifyModeShort(verifyMode)}`, callback_data: `cycle_verify_mode_${privateChatId}` },
+        { text: '重置用户验证', callback_data: `reset_verify_${privateChatId}` }
+      ],
+      [
+        { text: userRawEnabled ? '关闭用户Raw' : '开启用户Raw', callback_data: `toggle_user_raw_${privateChatId}` },
+        { text: 'GitHub项目', url: REPO_URL }
+      ],
+      [
+        { text: '删除用户', callback_data: `delete_user_${privateChatId}` }
+      ]
+    ];
+
+    await sendMessageToTopic(topicId, panelText, {
+      reply_markup: { inline_keyboard: buttons }
+    });
+    if (messageIdToDelete) {
+      await deleteMessage(GROUP_ID, messageIdToDelete);
+    }
   }
 
   return { handleRequest, maintenance };
