@@ -8,11 +8,13 @@
  *   D1                           [必填] Cloudflare D1 数据库绑定 (绑定变量名必须大写 D1)
  *
  *   MAX_MESSAGES_PER_MINUTE_ENV  [可选] 单用户每分钟最大消息数，默认 40
- *   VERIFY_MODE_ENV              [可选] 默认验证模式: button (多题型按钮，默认) | image (内置图形验证码) | turnstile (Turnstile 网页验证)
- *                                       注：若同时配置了下方两个 Turnstile 密钥且未指定 VERIFY_MODE_ENV，则自动默认使用 turnstile；
- *                                       管理员也可随时在群话题发送 /admin 在面板中一键切换验证模式。
+ *   VERIFY_MODE_ENV              [可选] 默认验证模式: image (内置图形验证码，默认) | button (多题型按钮) | turnstile (Turnstile 网页验证)
+ *                                       注：若同时配置了下方两个 Turnstile 密钥且未指定 VERIFY_MODE_ENV，则自动优先使用 turnstile；
+ *                                       未配置 Turnstile 时默认启用零配置 SVG 图形验证码；管理员也可随时在群话题发送 /admin 一键切换。
  *   TURNSTILE_SITE_KEY_ENV       [可选] Cloudflare Turnstile Site Key  ┐ 两个同时配置即可启用 Turnstile 人机验证
  *   TURNSTILE_SECRET_KEY_ENV     [可选] Cloudflare Turnstile Secret Key ┘ (强烈推荐，彻底拦截脚本广告号)
+ *   VERIFY_TTL_HOURS_ENV         [可选] 验证通过后的记忆时长(小时)，默认 0 = 永久记忆免重复验证（除非触发刷屏频率限制或管理员重置）
+ *   STRANGER_GATE_ENV            [可选] 陌生新访客门禁模式: smart (默认，疑似广告进 General 点同意才放行) | strict (所有新访客首信均需在 General 点同意) | auto_only (仅自动拦截高危广告)
  *   WEBHOOK_SECRET_ENV           [可选] 自定义 Webhook secret_token；不填则基于 BOT_TOKEN 自动派生高强度密钥
  *   ADMIN_KEY_ENV                [可选] 管理维护接口密钥；配置后访问 /registerWebhook、/unRegisterWebhook、/checkTables 需带 ?key=密钥
  *                                       不配置时 /registerWebhook 与 /checkTables 可直接访问（兼容 1.x），/unRegisterWebhook 需页面确认
@@ -32,7 +34,7 @@ const GITHUB_REPO = 'iawooo/ctt';
 const REPO_URL = `https://github.com/${GITHUB_REPO}`;
 
 // ───────────────────────── 核心运行参数 ─────────────────────────
-const VERIFIED_TTL_SECONDS = 24 * 3600;       // 验证通过有效期：24 小时
+const PERMANENT_VERIFIED_TTL_SECONDS = 100 * 365 * 86400; // 默认永久记忆验证状态（100年），除非触发频繁刷屏限制或管理员重置
 const CHALLENGE_TTL_SECONDS = 300;            // 单次验证挑战有效期：5 分钟
 const MAX_VERIFY_FAILS = 3;                   // 连续验证错误次数上限：3 次
 const FAIL_LOCK_SECONDS = 600;                // 连续答错后的冷却封禁时长：10 分钟
@@ -44,6 +46,9 @@ const MAINTENANCE_INTERVAL_MS = 3600 * 1000;  // 自动清理维护任务执行�
 const RAW_CACHE_TTL_MS = 30 * 60 * 1000;      // 远程 start.md / notification.md 内存缓存时间：30 分钟
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;   // Webhook 最大请求体：1 MB
 const MAX_FORM_BODY_BYTES = 64 * 1024;        // 验证表单最大请求体：64 KB
+const ADS_SCAN_BATCH_SIZE = 18;               // 单次智能扫描话题批大小（严格控制在 CF Workers 50 子请求限额以内）
+const ADS_DELETE_BATCH_SIZE = 22;             // 单次批量清理删除话题批大小（严格控制在 CF Workers 50 子请求限额以内）
+const SUSPECT_IDLE_SECONDS = 24 * 3600;       // 疑似“单次群发即走”历史潜伏广告的静默阈值：24 小时
 
 // 远程 Raw 地址（兼容 1.x 动态说明，带严格超时与本地兜底，绝不阻塞主流程）
 const RAW_START_URL = 'https://raw.githubusercontent.com/iawooo/ctt/refs/heads/main/CFTeleTrans/start.md';
@@ -55,15 +60,14 @@ const DEFAULT_START_TEXT =
 const DEFAULT_NOTIFICATION_TEXT =
   '🛡️管理员面板按钮功能说明\n' +
   '=================\n' +
-  '⚙️在本话题中发送 /admin 命令可打开管理员面板，也支持快捷命令：/status、/block、/unblock、/verify_user、/reset_user <ID>\n\n' +
+  '⚙️在本话题发送 /admin 打开管理面板；在主话题(General)或任意话题发送 /clean_ads 打开智能历史广告清理中心！\n' +
+  '⌨️快捷命令：/clean_ads、/keep、/status、/block、/unblock、/verify_user、/reset_user <ID>\n\n' +
   '--- 🔘按钮功能 ---\n' +
-  '➡️拉黑/解除拉黑：屏蔽或恢复该用户消息转发\n' +
-  '➡️开关验证码：全局开启或关闭人机验证\n' +
-  '➡️切换验证模式：多题型按钮 / 图形验证码 / Turnstile\n' +
-  '➡️重置用户验证：解除该用户验证冷却或重置验证状态\n' +
-  '➡️查询黑名单：列出当前所有被拉黑用户 ID\n' +
-  '➡️开关用户Raw：显示或隐藏用户端欢迎页项目说明\n' +
-  '➡️删除用户：清空该用户全部状态与话题映射';
+  '➡️拉黑 / 拉黑并删话题：屏蔽该用户或一键连同垃圾话题直接删除\n' +
+  '➡️智能清理广告：自动扫描并批量清理历史广告、注销死号与群发残留话题\n' +
+  '➡️开关验证码 / 切换模式：内置图形验证码(默认) / 多题型按钮 / Turnstile\n' +
+  '➡️设为信任用户：永久加白保护，不被广告清理误删\n' +
+  '➡️查询黑名单 / 开关用户Raw / 删除用户';
 
 // Telegram 服务类通知字段（不作为聊天内容转发）
 const SERVICE_KEYS = [
@@ -100,7 +104,13 @@ const SCHEMA = {
     is_verifying: 'INTEGER DEFAULT 0',
     verify_token: 'TEXT',
     verify_attempts: 'INTEGER DEFAULT 0',
-    verify_locked_until: 'INTEGER'
+    verify_locked_until: 'INTEGER',
+    is_trusted: 'INTEGER DEFAULT 0',
+    approval_status: 'TEXT',
+    held_msg_id: 'TEXT',
+    held_text: 'TEXT',
+    held_reason: 'TEXT',
+    review_msg_id: 'TEXT'
   },
   message_rates: {
     chat_id: 'TEXT PRIMARY KEY',
@@ -113,7 +123,14 @@ const SCHEMA = {
     chat_id: 'TEXT PRIMARY KEY',
     topic_id: 'TEXT NOT NULL',
     last_active: 'INTEGER',
-    verified_at: 'INTEGER'
+    verified_at: 'INTEGER',
+    admin_replied: 'INTEGER DEFAULT 0',
+    user_msg_count: 'INTEGER DEFAULT 0',
+    last_msg_preview: 'TEXT',
+    nickname_snapshot: 'TEXT',
+    spam_score: 'INTEGER DEFAULT 0',
+    spam_reason: 'TEXT',
+    scanned_at: 'INTEGER'
   },
   settings: {
     key: 'TEXT PRIMARY KEY',
@@ -468,69 +485,113 @@ function generateCaptchaCode(length = 5) {
   return code;
 }
 
-// 纯原生生成带贝塞尔干扰线、噪点、字符旋转抖动的 SVG 矢量图形验证码（零外部依赖）
+// 内置 31 字符纯矢量笔画字库 (0..10 x 0..14 网格)：生成纯 <path> 曲线轮廓，HTML/SVG 源码中零 <text> 明文泄露，防正则扒取与基础 OCR
+const VECTOR_GLYPH_STROKES = {
+  '2': [[1, 3, 3, 0, 8, 0, 10, 3, 10, 6, 0, 14, 10, 14]],
+  '3': [[1, 2, 3, 0, 8, 0, 10, 3, 8, 7, 4, 7], [8, 7, 10, 10, 8, 14, 3, 14, 1, 12]],
+  '4': [[8, 14, 8, 0, 0, 10, 10, 10]],
+  '5': [[10, 0, 1, 0, 1, 6, 7, 6, 10, 9, 8, 14, 2, 14, 0, 12]],
+  '6': [[9, 2, 6, 0, 2, 2, 0, 7, 2, 14, 8, 14, 10, 10, 8, 7, 1, 7]],
+  '7': [[0, 0, 10, 0, 4, 14]],
+  '8': [[3, 7, 1, 4, 3, 0, 7, 0, 9, 4, 7, 7, 3, 7, 0, 10, 2, 14, 8, 14, 10, 10, 7, 7]],
+  '9': [[9, 7, 2, 7, 0, 4, 2, 0, 8, 0, 10, 5, 8, 12, 4, 14, 1, 13]],
+  'A': [[0, 14, 5, 0, 10, 14], [2, 9, 8, 9]],
+  'B': [[1, 0, 1, 14], [1, 0, 7, 0, 9, 3, 7, 7, 1, 7], [7, 7, 10, 10, 8, 14, 1, 14]],
+  'C': [[10, 3, 7, 0, 3, 0, 0, 4, 0, 10, 3, 14, 7, 14, 10, 11]],
+  'D': [[1, 0, 1, 14], [1, 0, 6, 0, 10, 4, 10, 10, 6, 14, 1, 14]],
+  'E': [[10, 0, 1, 0, 1, 14, 10, 14], [1, 7, 8, 7]],
+  'F': [[10, 0, 1, 0, 1, 14], [1, 7, 8, 7]],
+  'G': [[10, 3, 7, 0, 2, 0, 0, 4, 0, 10, 2, 14, 8, 14, 10, 10, 10, 7, 5, 7]],
+  'H': [[1, 0, 1, 14], [9, 0, 9, 14], [1, 7, 9, 7]],
+  'J': [[3, 0, 10, 0], [7, 0, 7, 11, 5, 14, 2, 14, 0, 11]],
+  'K': [[1, 0, 1, 14], [10, 0, 1, 7, 10, 14]],
+  'M': [[0, 14, 0, 0, 5, 8, 10, 0, 10, 14]],
+  'N': [[1, 14, 1, 0, 9, 14, 9, 0]],
+  'P': [[1, 14, 1, 0, 7, 0, 10, 3, 7, 7, 1, 7]],
+  'Q': [[3, 0, 7, 0, 10, 4, 10, 10, 7, 14, 3, 14, 0, 10, 0, 4, 3, 0], [6, 10, 10, 14]],
+  'R': [[1, 14, 1, 0, 7, 0, 10, 3, 7, 7, 1, 7], [5, 7, 10, 14]],
+  'S': [[9, 2, 7, 0, 2, 0, 0, 3, 2, 6, 8, 8, 10, 11, 8, 14, 2, 14, 0, 12]],
+  'T': [[0, 0, 10, 0], [5, 0, 5, 14]],
+  'U': [[1, 0, 1, 11, 4, 14, 7, 14, 10, 11, 10, 0]],
+  'V': [[0, 0, 5, 14, 10, 0]],
+  'W': [[0, 0, 2, 14, 5, 6, 8, 14, 10, 0]],
+  'X': [[0, 0, 10, 14], [10, 0, 0, 14]],
+  'Y': [[0, 0, 5, 7, 10, 0], [5, 7, 5, 14]],
+  'Z': [[0, 0, 10, 0, 0, 14, 10, 14]]
+};
+
+// 纯原生生成零 <text> 节点、乱序 DOM 矢量 <path> 笔画、带旋转扭曲与贝塞尔干扰层的抗 OCR 图形验证码
 function renderCaptchaSvg(code) {
-  const width = 240;
-  const height = 84;
+  const width = 248;
+  const height = 88;
   const palette = ['#1d4ed8', '#0f766e', '#7c2d12', '#6d28d9', '#be123c', '#1e293b', '#0369a1'];
-  const parts = [
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="验证码图片" style="border-radius:10px;border:1px solid #dbe2ea;background:#f8fafc;user-select:none">`,
+  const bgNodes = [
     `<rect width="100%" height="100%" fill="#f4f7fb"/>`
   ];
 
   // 背景斜向网格细线
-  for (let i = 0; i < 7; i++) {
-    const x1 = randInt(0, width);
-    const y1 = randInt(0, height);
-    const x2 = randInt(0, width);
-    const y2 = randInt(0, height);
-    parts.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#cbd5e1" stroke-width="1" opacity="0.65"/>`);
-  }
-
-  // 随机贝塞尔曲线干扰层
-  for (let i = 0; i < 5; i++) {
-    const color = palette[randInt(0, palette.length - 1)];
-    const d = `M ${randInt(0, 40)} ${randInt(8, height - 8)} C ${randInt(50, 110)} ${randInt(-10, height + 10)}, ${randInt(130, 190)} ${randInt(-10, height + 10)}, ${randInt(200, width)} ${randInt(8, height - 8)}`;
-    parts.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="${randInt(1, 2)}" opacity="0.42"/>`);
-  }
-
-  // 干扰噪点与伪字符浅色残影
-  for (let i = 0; i < 20; i++) {
-    const cx = randInt(6, width - 6);
-    const cy = randInt(6, height - 6);
-    const r = randInt(1, 3);
-    const color = palette[randInt(0, palette.length - 1)];
-    parts.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}" opacity="0.28"/>`);
-  }
-
-  // 渲染验证码主字符（独立旋转、上下位移、粗细描边变化）
-  const chars = Array.from(String(code));
-  const step = Math.floor((width - 36) / Math.max(chars.length, 1));
-  for (let i = 0; i < chars.length; i++) {
-    const ch = escapeHtml(chars[i]);
-    const x = 24 + i * step + randInt(-4, 4);
-    const y = 53 + randInt(-7, 7);
-    const angle = randInt(-25, 25);
-    const fontSize = randInt(30, 36);
-    const color = palette[randInt(0, palette.length - 1)];
-    const hollow = randInt(0, 3) === 0;
-    const styleAttr = hollow
-      ? `fill="none" stroke="${color}" stroke-width="1.8"`
-      : `fill="${color}" stroke="${color}" stroke-width="0.6"`;
-    parts.push(
-      `<text x="${x}" y="${y}" font-family="monospace,'Courier New',Consolas,sans-serif" font-size="${fontSize}" font-weight="bold" ${styleAttr} transform="rotate(${angle} ${x} ${y - 10})">${ch}</text>`
+  for (let i = 0; i < 8; i++) {
+    bgNodes.push(
+      `<line x1="${randInt(0, width)}" y1="${randInt(0, height)}" x2="${randInt(0, width)}" y2="${randInt(0, height)}" stroke="#cbd5e1" stroke-width="1" opacity="0.6"/>`
     );
   }
 
-  // 前景穿过字符的细干扰曲线
-  for (let i = 0; i < 2; i++) {
+  // 干扰噪点
+  for (let i = 0; i < 24; i++) {
     const color = palette[randInt(0, palette.length - 1)];
-    const d = `M ${randInt(5, 30)} ${randInt(15, height - 15)} Q ${randInt(90, 150)} ${randInt(5, height - 5)} ${randInt(210, width - 5)} ${randInt(15, height - 15)}`;
-    parts.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="1.4" opacity="0.5"/>`);
+    bgNodes.push(
+      `<circle cx="${randInt(6, width - 6)}" cy="${randInt(6, height - 6)}" r="${randInt(1, 3)}" fill="${color}" opacity="0.26"/>`
+    );
   }
 
-  parts.push('</svg>');
-  return parts.join('');
+  // 将所有字符矢量笔画与同风格伪造干扰曲线混合洗牌输出，彻底消除 DOM 字符顺序特征
+  const pathPool = [];
+  for (let i = 0; i < 7; i++) {
+    const color = palette[randInt(0, palette.length - 1)];
+    const d = `M ${randInt(0, 45)} ${randInt(8, height - 8)} C ${randInt(50, 115)} ${randInt(-12, height + 12)}, ${randInt(130, 195)} ${randInt(-12, height + 12)}, ${randInt(200, width)} ${randInt(8, height - 8)}`;
+    pathPool.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="${(randInt(14, 24) / 10).toFixed(1)}" stroke-linecap="round" opacity="0.45"/>`);
+  }
+
+  const chars = Array.from(String(code).toUpperCase());
+  const step = Math.floor((width - 38) / Math.max(chars.length, 1));
+  for (let i = 0; i < chars.length; i++) {
+    const strokes = VECTOR_GLYPH_STROKES[chars[i]] || VECTOR_GLYPH_STROKES['A'];
+    const baseX = 20 + i * step + randInt(-3, 3);
+    const baseY = 24 + randInt(-6, 6);
+    const scaleX = randInt(21, 25) / 10;
+    const scaleY = randInt(23, 27) / 10;
+    const angleRad = (randInt(-22, 22) * Math.PI) / 180;
+    const cosA = Math.cos(angleRad);
+    const sinA = Math.sin(angleRad);
+    const cx = 5 * scaleX;
+    const cy = 7 * scaleY;
+    const color = palette[randInt(0, palette.length - 1)];
+    const strokeW = (randInt(26, 34) / 10).toFixed(1);
+
+    for (const poly of strokes) {
+      const cmds = [];
+      for (let p = 0; p < poly.length; p += 2) {
+        const lx = poly[p] * scaleX - cx;
+        const ly = poly[p + 1] * scaleY - cy;
+        const jitterX = (randInt(-6, 6) / 10);
+        const jitterY = (randInt(-6, 6) / 10);
+        const tx = (baseX + cx + lx * cosA - ly * sinA + jitterX).toFixed(1);
+        const ty = (baseY + cy + lx * sinA + ly * cosA + jitterY).toFixed(1);
+        cmds.push(`${p === 0 ? 'M' : 'L'} ${tx} ${ty}`);
+      }
+      pathPool.push(
+        `<path d="${cmds.join(' ')}" fill="none" stroke="${color}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"/>`
+      );
+    }
+  }
+
+  shuffle(pathPool);
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="安全验证码" style="border-radius:10px;border:1px solid #dbe2ea;background:#f8fafc;user-select:none">`,
+    ...bgNodes,
+    ...pathPool,
+    '</svg>'
+  ].join('');
 }
 
 function formatVerifyModeLabel(mode) {
@@ -543,6 +604,322 @@ function formatVerifyModeShort(mode) {
   if (mode === 'turnstile') return 'Turnstile';
   if (mode === 'image') return '图形验证码';
   return '多题型按钮';
+}
+
+function formatStrangerGateLabel(mode) {
+  if (mode === 'strict') return '严格门禁（陌生人首信全进 General 点同意）';
+  if (mode === 'auto_only') return '仅自动拦截高危广告';
+  return '智能门禁（疑似广告进 General 点同意）';
+}
+
+function formatStrangerGateShort(mode) {
+  if (mode === 'strict') return '陌生人全审';
+  if (mode === 'auto_only') return '仅拦高危';
+  return '疑似进General审核';
+}
+
+// 去除零宽字符与常见插字符号（破解 "云.端.监.听"、"全 球 静 态 I P"、"飞_机_会_员" 等拆字绕过手法）
+function normalizeAntiObfuscation(input) {
+  return String(input || '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u3164\u2800\s._\-*·•|/\\~`^]+/g, '');
+}
+
+// 提取 Telegram 消息对象中的深层营销/外链/转发/内联按钮特征
+function extractMessageSignals(message) {
+  if (!message || typeof message !== 'object') {
+    return {
+      hasExternalLink: false,
+      hasMentionOrContact: false,
+      isForwarded: false,
+      hasViaBot: false,
+      hasInlineButtons: false,
+      mediaTypeLabel: ''
+    };
+  }
+  const rawBody = `${message.text || ''}\n${message.caption || ''}`;
+  const entities = [...(message.entities || []), ...(message.caption_entities || [])];
+
+  const hasEntityLink = entities.some((e) => e && (e.type === 'url' || e.type === 'text_link'));
+  const hasRegexLink = /https?:\/\/\S+|t\.me\/[A-Za-z0-9_+]{3,}|telegram\.me\/[A-Za-z0-9_+]{3,}/i.test(rawBody);
+  const hasExternalLink = hasEntityLink || hasRegexLink;
+
+  const hasEntityMention = entities.some((e) => e && (e.type === 'mention' || e.type === 'phone_number'));
+  const hasRegexContact = /@[A-Za-z0-9_]{4,}|(?:加微|微信|薇信|vx|v信)\s*[:：]?\s*[A-Za-z0-9_-]{5,}|私聊客服|联系客服/iu.test(rawBody);
+  const hasMentionOrContact = hasEntityMention || hasRegexContact;
+
+  const isForwarded = !!(
+    message.forward_origin ||
+    message.forward_from_chat ||
+    message.forward_from ||
+    message.forward_sender_name ||
+    message.is_automatic_forward
+  );
+  const hasViaBot = !!(message.via_bot && message.via_bot.id);
+  const hasInlineButtons = Array.isArray(message.reply_markup?.inline_keyboard) && message.reply_markup.inline_keyboard.length > 0;
+
+  let mediaTypeLabel = '';
+  if (message.photo) mediaTypeLabel = '[图片]';
+  else if (message.video || message.video_note) mediaTypeLabel = '[视频]';
+  else if (message.document) mediaTypeLabel = '[文件]';
+  else if (message.voice || message.audio) mediaTypeLabel = '[语音/音频]';
+  else if (message.sticker || message.animation) mediaTypeLabel = '[贴纸/动图]';
+  else if (message.contact || message.location || message.venue) mediaTypeLabel = '[名片/位置]';
+  else if (message.story || message.poll || message.paid_media) mediaTypeLabel = '[动态/投票]';
+
+  return {
+    hasExternalLink,
+    hasMentionOrContact,
+    isForwarded,
+    hasViaBot,
+    hasInlineButtons,
+    mediaTypeLabel
+  };
+}
+
+// ───────────────────────── 智能历史与实时广告识别引擎 ─────────────────────────
+const HIGH_CONFIDENCE_AD_RULES = [
+  {
+    re: /^(点击|点我|查看|请看|看我|点头像|进)?\s*(主页|简介|资料|头像|置顶|签名|频道)(看业务|联系|有惊喜|解锁|获取)?$/iu,
+    field: 'nickname',
+    score: 92,
+    label: '昵称引导点击主页广告号'
+  },
+  {
+    re: /点击主页|点我主页|看我主页|看简介联系|点头像看简介|主页有惊喜|业务看主页|详情看简介/iu,
+    field: 'any',
+    score: 90,
+    label: '主页/简介引流广告'
+  },
+  {
+    re: /(云端|手机|微信|同步|无感|远程).{0,4}(监听|远控|监控|木马)|ios无感|无感远控|定位查档|开盒查档|社工库|查个人轨迹|查开房记录/iu,
+    field: 'any',
+    score: 96,
+    label: '监听/远控/查档灰产广告'
+  },
+  {
+    re: /tg科技号|科技号批发|协议号|直登号|tdata号|session号|飞机号批发|老号批发|抗封号|代发广告|群发引流|强拉活人|克隆群组|霸屏推广|代拉群|炸群软件|炒群软件/iu,
+    field: 'any',
+    score: 94,
+    label: 'TG科技号/协议号/拉群广告'
+  },
+  {
+    re: /公开公示\d+万|押金\d*(万|u\b|usdt)|汇旺担保|好旺担保|新币担保|公群担保|专群担保|跑分车队|代收代付|承兑洗u|黑u换|白资换u|卡接回u/iu,
+    field: 'any',
+    score: 96,
+    label: '担保公群/跑分洗U灰产广告'
+  },
+  {
+    re: /🔍快搜|极搜|神马官(方|网)|【神马|搜群神器|tg中文搜索|全网资源搜索/iu,
+    field: 'any',
+    score: 92,
+    label: 'TG搜索索引引流广告'
+  },
+  {
+    re: /百家乐|哈希竞猜|加拿大28|六合彩|体育投注|首存彩金|高赔率返水|同城约炮|全国外围|上门服务|裸聊直播|福利姬资源|暗网猎奇/iu,
+    field: 'any',
+    score: 94,
+    label: '博彩/色情违规群发广告'
+  },
+  {
+    re: /(全球|海外|各国|独享|原生|双isp|家宽).{0,8}(静态|动态|住宅)ip/iu,
+    field: 'any',
+    score: 88,
+    label: '代理IP批量营销广告'
+  },
+  {
+    re: /您的账号涉嫌违规|24小时内限制登录|点击.{0,8}解除限制|官方安全中心认证/iu,
+    field: 'any',
+    score: 96,
+    label: '仿冒官方封号钓鱼诈骗'
+  }
+];
+
+// 中风险疑似软广词库（命中即进入 General 主话题待管理员同意，既不漏掉软广，也允许真实业务由管理员一键放行）
+const SUSPECT_SOFT_AD_RULES = [
+  {
+    re: /飞机会员|tg会员.{0,6}(代开|低价|折|年付)|免费领.{0,6}会员|premium代开/iu,
+    score: 68,
+    label: '疑似TG会员代开/钓鱼推销'
+  },
+  {
+    re: /trx能量|能量租赁|笔数套餐|免手续费转u|usdt闪兑|秒换trx/iu,
+    score: 68,
+    label: '疑似TRX能量/闪兑营销'
+  },
+  {
+    re: /海外推广|引流获客|精准粉|兼职日结|宝妈兼职|手机做单|挂机赚钱|招商代理|合营计划|负盈利分红/iu,
+    score: 72,
+    label: '疑似推广引流/兼职招商广告'
+  }
+];
+
+/**
+ * 多维智能广告评分器：
+ * - tier === 'high' (score >= 85): 高确信黑灰产垃圾广告（实时直接拦截拉黑；历史扫描归入一键安全清理）
+ * - tier === 'quarantine' (35 <= score < 85): 疑似广告/外链/转发/带按钮/频道导流（实时拦截到 General 主话题待管理员点“同意”才放行）
+ * - tier === 'suspect' (历史 >24h 单次发完即走旧话题): 归入 /clean_ads 第二档供管理员核对清理
+ * - tier === 'safe' (score < 35 或管理员已回复/已同意): 正常放行
+ */
+function evaluateAdRisk({
+  nickname = '',
+  username = '',
+  bio = '',
+  messageText = '',
+  hasPersonalChannel = false,
+  hasBusinessIntro = false,
+  msgSignals = null,
+  isDeactivated = false,
+  isBlocked = false,
+  adminReplied = false,
+  totalMsgs = 0,
+  ageSeconds = 0
+} = {}) {
+  if (asBool(adminReplied)) {
+    return { score: 0, tier: 'safe', reason: null };
+  }
+  if (asBool(isBlocked)) {
+    return { score: 100, tier: 'high', reason: '已拉黑用户的残留话题' };
+  }
+  if (isDeactivated) {
+    return { score: 95, tier: 'high', reason: '账号已注销或被官方封禁' };
+  }
+
+  const nickStr = String(nickname || '').trim();
+  const userStr = String(username || '').trim();
+  const bioStr = String(bio || '').trim();
+  const msgStr = String(messageText || '').trim();
+  const combinedRaw = `${nickStr}\n${bioStr}\n${msgStr}`;
+  const combinedNorm = `${normalizeAntiObfuscation(nickStr)}\n${normalizeAntiObfuscation(bioStr)}\n${normalizeAntiObfuscation(msgStr)}`;
+  const nickNorm = normalizeAntiObfuscation(nickStr);
+
+  let score = 0;
+  const reasons = [];
+
+  for (const rule of HIGH_CONFIDENCE_AD_RULES) {
+    const rawTarget = rule.field === 'nickname' ? nickStr : combinedRaw;
+    const normTarget = rule.field === 'nickname' ? nickNorm : combinedNorm;
+    if ((rawTarget && rule.re.test(rawTarget)) || (normTarget && rule.re.test(normTarget))) {
+      score = Math.max(score, rule.score);
+      if (!reasons.includes(rule.label)) reasons.push(rule.label);
+    }
+  }
+
+  for (const rule of SUSPECT_SOFT_AD_RULES) {
+    if (rule.re.test(combinedRaw) || rule.re.test(combinedNorm)) {
+      score = Math.max(score, rule.score);
+      if (!reasons.includes(rule.label)) reasons.push(rule.label);
+    }
+  }
+
+  // 组合特征与消息结构风险加权
+  let comboScore = 0;
+  const comboReasons = [];
+
+  if (/[🔥📢💥💎💰🧧]\s*【[^】]{2,26}】/u.test(combinedRaw) || /🔥.{0,10}老板(需要|有需要|看过来|合作|了解)/u.test(combinedNorm)) {
+    comboScore += 50;
+    comboReasons.push('营销标题党横幅');
+  }
+  if (/(主营|承接|供应|一手货源|稀缺资源|稀缺渠道|全网最低|诚招代理|日结兼职|实力对接|合作共赢|24小时客服|官方频道|认准唯一|免费测试|白菜价)/u.test(combinedNorm)) {
+    comboScore += 45;
+    comboReasons.push('商业推销话术');
+  }
+  if (/@[A-Za-z0-9_]{4,}|t\.me\/[A-Za-z0-9_+]{4,}/i.test(bioStr)) {
+    comboScore += 45;
+    comboReasons.push('个人简介挂外链/频道');
+  }
+  if (hasPersonalChannel) {
+    comboScore += 50;
+    comboReasons.push('主页绑定公开频道');
+  }
+  if (hasBusinessIntro) {
+    comboScore += 40;
+    comboReasons.push('商业营销主页');
+  }
+  if (msgSignals) {
+    if (msgSignals.hasInlineButtons) {
+      comboScore += 65;
+      comboReasons.push('携带内联广告按钮');
+    }
+    if (msgSignals.hasViaBot) {
+      comboScore += 60;
+      comboReasons.push('通过第三方发帖机器人发送');
+    }
+    if (msgSignals.isForwarded) {
+      comboScore += 52;
+      comboReasons.push('陌生人转发外部频道/消息');
+    }
+    if (msgSignals.hasExternalLink) {
+      comboScore += 50;
+      comboReasons.push('首信携带外部链接');
+    }
+    if (msgSignals.hasMentionOrContact) {
+      comboScore += 45;
+      comboReasons.push('首信携带@账号或导流联系方式');
+    }
+  } else if (/@[A-Za-z0-9_]{4,}|t\.me\/[A-Za-z0-9_+]{4,}/i.test(msgStr)) {
+    comboScore += 35;
+    comboReasons.push('外链导流账号');
+  }
+
+  if (/^(jaiqun|jiaqun|laqun|qunfa|tuiguang|yinliu|kefu|daili|ushang)\d{3,}$/i.test(userStr) || /^[a-z]{4,10}\d{6,}$/.test(userStr)) {
+    comboScore += 25;
+    comboReasons.push('批量营销用户名');
+  }
+
+  // 组合与软广特征封顶 82 分 (< 85)：实时对话中一律送进 General 主话题请管理员点“同意/拒绝”（避免误杀挂了个人频道的真实博主），而在 /clean_ads 历史扫描中 (>= 80) 仍可一键清理
+  const cappedCombo = Math.min(82, comboScore);
+  if (cappedCombo > score) {
+    score = cappedCombo;
+  }
+  for (const cr of comboReasons) {
+    if (reasons.length < 3 && !reasons.includes(cr)) reasons.push(cr);
+  }
+
+  if (score >= 85) {
+    return {
+      score,
+      tier: 'high',
+      reason: reasons.slice(0, 2).join(' + ') || '命中高危灰产广告特征'
+    };
+  }
+
+  if (score >= 35 && ageSeconds < SUSPECT_IDLE_SECONDS) {
+    return {
+      score,
+      tier: 'quarantine',
+      reason: reasons.slice(0, 2).join(' + ') || '疑似营销推广内容'
+    };
+  }
+
+  // 历史潜伏“发完即走”疑似广告分层（仅对 >24 小时未互动、总消息 <=3 且管理员从未回复过的旧话题生效，保护当日新访客）
+  if (ageSeconds >= SUSPECT_IDLE_SECONDS && totalMsgs <= 3) {
+    if (totalMsgs === 0 && score >= 35) {
+      return {
+        score: 85,
+        tier: 'high',
+        reason: (reasons[0] ? `${reasons[0]} + ` : '') + '过验证未发言僵尸号'
+      };
+    }
+    const days = Math.max(1, Math.floor(ageSeconds / 86400));
+    const suspectReason = totalMsgs === 0
+      ? `验证后超 ${days} 天未发消息的空话题`
+      : `超 ${days} 天未互动且仅单向发过 ≤${totalMsgs} 条消息`;
+    return {
+      score: Math.max(score, 45),
+      tier: 'suspect',
+      reason: reasons.length > 0 ? `${reasons[0]} / ${suspectReason}` : suspectReason
+    };
+  }
+
+  if (score >= 35) {
+    return {
+      score,
+      tier: 'quarantine',
+      reason: reasons.slice(0, 2).join(' + ') || '疑似营销推广内容'
+    };
+  }
+
+  return { score, tier: 'safe', reason: null };
 }
 
 // ───────────────────────── Worker 入口导出 ─────────────────────────
@@ -590,6 +967,12 @@ function makeBot(env, ctx, origin) {
   const HAS_TURNSTILE_KEYS = !!(TURNSTILE_SITE_KEY && TURNSTILE_SECRET);
 
   const ENV_VERIFY_MODE_RAW = (cleanEnv(env?.VERIFY_MODE_ENV) || '').toLowerCase();
+  const ENV_STRANGER_GATE_RAW = (cleanEnv(env?.STRANGER_GATE_ENV) || '').toLowerCase();
+  const parsedVerifyTtlHours = parseFloat(env?.VERIFY_TTL_HOURS_ENV);
+  const VERIFY_TTL_HOURS = parsedVerifyTtlHours > 0 ? parsedVerifyTtlHours : 0;
+  const EFFECTIVE_VERIFIED_TTL_SECONDS = VERIFY_TTL_HOURS > 0
+    ? Math.floor(VERIFY_TTL_HOURS * 3600)
+    : PERMANENT_VERIFIED_TTL_SECONDS;
   const CUSTOM_WEBHOOK_SECRET_RAW = cleanEnv(env?.WEBHOOK_SECRET_ENV);
   const ADMIN_KEY = cleanEnv(env?.ADMIN_KEY_ENV);
   const BASE_URL = (cleanEnv(env?.BASE_URL_ENV) || '').replace(/\/+$/, '') || null;
@@ -717,6 +1100,34 @@ function makeBot(env, ctx, origin) {
     });
   }
 
+  // 支持同时在 General 主话题（无 topicId）或指定子话题中发送群消息
+  function sendMessageToGroup(topicId, textBody, extra = {}) {
+    const payload = {
+      chat_id: GROUP_ID,
+      text: textBody,
+      ...extra
+    };
+    if (topicId && Number(topicId) > 0) {
+      payload.message_thread_id = Number(topicId);
+    }
+    return tg('sendMessage', payload);
+  }
+
+  async function editOrSendGroupMessage(topicId, messageId, textBody, extra = {}) {
+    if (messageId) {
+      const editRes = await tg('editMessageText', {
+        chat_id: GROUP_ID,
+        message_id: Number(messageId),
+        text: textBody,
+        ...extra
+      }, 1);
+      if (editRes.ok || /message is not modified/i.test(editRes.description || '')) {
+        return editRes;
+      }
+    }
+    return await sendMessageToGroup(topicId, textBody, extra);
+  }
+
   async function deleteMessage(chatId, messageId) {
     if (!chatId || !messageId) return;
     await tg('deleteMessage', { chat_id: chatId, message_id: Number(messageId) }, 1);
@@ -824,10 +1235,24 @@ function makeBot(env, ctx, origin) {
     await D1.batch([
       D1.prepare(`INSERT OR IGNORE INTO settings (key, value) VALUES ('verification_enabled', 'true')`),
       D1.prepare(`INSERT OR IGNORE INTO settings (key, value) VALUES ('user_raw_enabled', 'true')`),
+      D1.prepare(`INSERT OR IGNORE INTO settings (key, value) VALUES ('ad_shield_enabled', 'true')`),
       D1.prepare(`INSERT OR IGNORE INTO settings (key, value) VALUES ('last_maintenance', ?)`).bind(String(initTs)),
       D1.prepare(`CREATE INDEX IF NOT EXISTS idx_topic_mappings_topic ON chat_topic_mappings (topic_id)`),
+      D1.prepare(`CREATE INDEX IF NOT EXISTS idx_topic_mappings_scanned ON chat_topic_mappings (scanned_at, spam_score)`),
       D1.prepare(`CREATE INDEX IF NOT EXISTS idx_processed_updates_created ON processed_updates (created_at)`),
       D1.prepare(`CREATE INDEX IF NOT EXISTS idx_user_states_verify_token ON user_states (verify_token)`),
+      // 从 1.x 升级时利用 message_rates.window_start 自动回填旧话题的真实最后活跃时间，精准区分历史旧广告与当日新访客
+      D1.prepare(
+        `UPDATE chat_topic_mappings
+         SET last_active = (
+           SELECT CAST(mr.window_start / 1000 AS INTEGER)
+           FROM message_rates mr
+           WHERE mr.chat_id = chat_topic_mappings.chat_id
+             AND mr.window_start IS NOT NULL
+             AND mr.window_start > 0
+         )
+         WHERE last_active IS NULL`
+      ),
       D1.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', ?)`).bind(SCHEMA_VERSION)
     ]);
     lastMaintenanceMs = Math.max(lastMaintenanceMs, initTs);
@@ -862,21 +1287,38 @@ function makeBot(env, ctx, origin) {
          SET is_verifying = 0, verification_code = NULL, code_expiry = NULL, verify_token = NULL
          WHERE is_verifying IN (1, '1', 'true', 'TRUE')`
       ).run();
+    } else if (key === 'verify_mode') {
+      // 管理员切换验证模式时清理尚未完成的旧验证题，让未验证用户下次发消息直接获取新模式验证
+      await D1.prepare(
+        `UPDATE user_states
+         SET is_verifying = 0, verification_code = NULL, code_expiry = NULL, verify_token = NULL
+         WHERE is_verifying IN (1, '1', 'true', 'TRUE') OR verify_token IS NOT NULL`
+      ).run();
     }
   }
 
-  // 解析当前生效的验证模式：优先读取后台 /admin 面板设置，其次读取环境变量 VERIFY_MODE_ENV，最后自动判断 Turnstile 或按钮验证
+  // 解析当前生效的验证模式：优先读取后台 /admin 面板设置，其次环境变量 VERIFY_MODE_ENV；配置了 Turnstile 则优先 Turnstile，否则默认启用内置 SVG 图形验证码
   async function getEffectiveVerifyMode() {
     const dbMode = (await getSetting('verify_mode') || '').toLowerCase();
-    const candidate = dbMode || ENV_VERIFY_MODE_RAW || (HAS_TURNSTILE_KEYS ? 'turnstile' : 'button');
+    const candidate = dbMode || ENV_VERIFY_MODE_RAW || (HAS_TURNSTILE_KEYS ? 'turnstile' : 'image');
+    const webBase = BASE_URL || origin;
+    const canServeWebCaptcha = !!(webBase && webBase.startsWith('https://'));
+
     if (candidate === 'turnstile') {
-      return HAS_TURNSTILE_KEYS ? 'turnstile' : 'button';
+      if (HAS_TURNSTILE_KEYS) return 'turnstile';
+      return canServeWebCaptcha ? 'image' : 'button';
     }
     if (candidate === 'image') {
-      const webBase = BASE_URL || origin;
-      return webBase && webBase.startsWith('https://') ? 'image' : 'button';
+      return canServeWebCaptcha ? 'image' : 'button';
     }
     return 'button';
+  }
+
+  async function getStrangerGateMode() {
+    const dbGate = (await getSetting('stranger_gate_mode') || '').toLowerCase();
+    const candidate = dbGate || ENV_STRANGER_GATE_RAW || 'smart';
+    if (candidate === 'strict' || candidate === 'auto_only') return candidate;
+    return 'smart';
   }
 
   async function getState(chatId) {
@@ -1270,8 +1712,8 @@ function makeBot(env, ctx, origin) {
         const verifyLine = verifyMode === 'turnstile'
           ? 'Turnstile'
           : verifyMode === 'image'
-            ? '内置图形验证码'
-            : '多题型按钮验证（支持 /admin 切换图形验证码或配置 Turnstile）';
+            ? '内置 SVG 图形验证码（默认防广告模式）'
+            : '多题型按钮验证（可在 /admin 切换为图形验证码或配置 Turnstile）';
         const ttlLine = TOPIC_TTL_DAYS ? `${TOPIC_TTL_DAYS} 天` : '未开启';
 
         const report = {
@@ -1508,18 +1950,44 @@ function makeBot(env, ctx, origin) {
     }
 
     const topicId = message.message_thread_id;
-    if (!topicId) return; // General 主话题消息绝不向用户转发
-    if (message.reply_to_message && message.is_topic_message !== true) {
-      return; // General 中回复普通消息也可能携带 message_thread_id，严格忽略
-    }
-
+    // General 中回复普通消息也可能携带 message_thread_id，将其视为 General 主话题上下文而非用户子话题
+    const isGeneralReply = !!(message.reply_to_message && message.is_topic_message !== true);
+    const effectiveTopicId = (!topicId || isGeneralReply) ? null : topicId;
     const msgText = (message.text || '').trim();
 
-    // /reset_user <chat_id> 允许在任意绑定话题或存在映射的话题中使用
-    const privateChatId = await getPrivateChatId(topicId);
+    // 全局智能广告清理命令：支持在 General 主话题及任意子话题中直接运行
+    if (/^\/(clean_ads|ads)(@\w+)?(\s|$)/.test(msgText)) {
+      if (!(await isAdminMessage(message))) {
+        await sendMessageToGroup(effectiveTopicId, '只有管理员可以使用此功能。');
+        return;
+      }
+      await handleCleanAdsCommand(effectiveTopicId);
+      return;
+    }
+
+    if (!effectiveTopicId) {
+      // General 主话题中仅响应带明确 chat_id 参数的管理员维护指令，普通群聊消息绝不转发给私聊用户
+      if (/^\/reset_user(@\w+)?(\s|$)/.test(msgText)) {
+        await handleResetUserCommand(null, message, msgText);
+      } else if (/^\/(block|unblock|verify_user|keep)(@\w+)?\s+(-?\d+)(\s|$)/.test(msgText)) {
+        if (!(await isAdminMessage(message))) {
+          await sendMessageToGroup(null, '只有管理员可以使用此功能。');
+          return;
+        }
+        await handleQuickAdminCommand(null, null, msgText);
+      }
+      return;
+    }
+
+    // /reset_user <chat_id> 或 /keep <chat_id> 允许在任意子话题中使用
+    const privateChatId = await getPrivateChatId(effectiveTopicId);
     if (!privateChatId) {
       if (/^\/reset_user(@\w+)?(\s|$)/.test(msgText)) {
-        await handleResetUserCommand(topicId, message, msgText);
+        await handleResetUserCommand(effectiveTopicId, message, msgText);
+      } else if (/^\/(block|unblock|verify_user|keep)(@\w+)?\s+(-?\d+)(\s|$)/.test(msgText)) {
+        if (await isAdminMessage(message)) {
+          await handleQuickAdminCommand(effectiveTopicId, null, msgText);
+        }
       }
       return;
     }
@@ -1527,37 +1995,37 @@ function makeBot(env, ctx, origin) {
     // 话题内管理员命令路由
     if (/^\/admin(@\w+)?(\s|$)/.test(msgText)) {
       if (!(await isAdminMessage(message))) {
-        await sendMessageToTopic(topicId, '只有管理员可以使用此功能。');
+        await sendMessageToTopic(effectiveTopicId, '只有管理员可以使用此功能。');
         return;
       }
-      await sendAdminPanel(topicId, privateChatId, message.message_id);
+      await sendAdminPanel(effectiveTopicId, privateChatId, message.message_id);
       return;
     }
 
     if (/^\/reset_user(@\w+)?(\s|$)/.test(msgText)) {
-      await handleResetUserCommand(topicId, message, msgText);
+      await handleResetUserCommand(effectiveTopicId, message, msgText);
       return;
     }
 
     if (/^\/status(@\w+)?(\s|$)/.test(msgText)) {
       if (!(await isAdminMessage(message))) {
-        await sendMessageToTopic(topicId, '只有管理员可以使用此功能。');
+        await sendMessageToTopic(effectiveTopicId, '只有管理员可以使用此功能。');
         return;
       }
-      await sendUserStatusSummary(topicId, privateChatId);
+      await sendUserStatusSummary(effectiveTopicId, privateChatId);
       return;
     }
 
-    if (/^\/(block|unblock|verify_user)(@\w+)?(\s|$)/.test(msgText)) {
+    if (/^\/(block|unblock|verify_user|keep)(@\w+)?(\s|$)/.test(msgText)) {
       if (!(await isAdminMessage(message))) {
-        await sendMessageToTopic(topicId, '只有管理员可以使用此功能。');
+        await sendMessageToTopic(effectiveTopicId, '只有管理员可以使用此功能。');
         return;
       }
-      await handleQuickAdminCommand(topicId, privateChatId, msgText);
+      await handleQuickAdminCommand(effectiveTopicId, privateChatId, msgText);
       return;
     }
 
-    // 正常管理员回复转发至用户私聊
+    // 正常管理员回复转发至用户私聊（一旦管理员回复成功，自动将该会话标记为受保护正常联系人 admin_replied = 1）
     const copyRes = await tg('copyMessage', {
       chat_id: privateChatId,
       from_chat_id: message.chat.id,
@@ -1565,11 +2033,21 @@ function makeBot(env, ctx, origin) {
     });
 
     if (copyRes.ok) {
-      bg(D1.prepare('UPDATE chat_topic_mappings SET last_active = ? WHERE chat_id = ? AND topic_id = ?')
-        .bind(nowSec(), privateChatId, String(topicId)).run());
-      bg(ackDelivered(topicId, message.message_id));
+      bg(D1.batch([
+        D1.prepare(
+          `UPDATE chat_topic_mappings
+           SET last_active = ?, admin_replied = 1, spam_score = 0, spam_reason = NULL
+           WHERE chat_id = ? AND topic_id = ?`
+        ).bind(nowSec(), privateChatId, String(effectiveTopicId)),
+        D1.prepare(
+          `UPDATE user_states
+           SET is_trusted = 1, approval_status = 'approved'
+           WHERE chat_id = ?`
+        ).bind(privateChatId)
+      ]));
+      bg(ackDelivered(effectiveTopicId, message.message_id));
     } else {
-      await sendMessageToTopic(topicId, `⚠️ 消息未能送达用户：${copyRes.description || '未知错误（可能用户已停用并屏蔽机器人）'}`);
+      await sendMessageToTopic(effectiveTopicId, `⚠️ 消息未能送达用户：${copyRes.description || '未知错误（可能用户已停用并屏蔽机器人）'}`);
     }
   }
 
@@ -1597,33 +2075,62 @@ function makeBot(env, ctx, origin) {
 
   async function handleResetUserCommand(topicId, message, msgText) {
     if (!(await isAdminMessage(message))) {
-      await sendMessageToTopic(topicId, '只有管理员可以使用此功能。');
+      await sendMessageToGroup(topicId, '只有管理员可以使用此功能。');
       return;
     }
     const parts = msgText.trim().split(/\s+/);
     if (parts.length !== 2 || !/^-?\d+$/.test(parts[1])) {
-      await sendMessageToTopic(topicId, '用法：/reset_user <chat_id>');
+      await sendMessageToGroup(topicId, '用法：/reset_user <chat_id>');
       return;
     }
     const targetChatId = parts[1];
     await deleteUserData(targetChatId);
-    await sendMessageToTopic(topicId, `用户 ${targetChatId} 的状态已重置。`);
+    await sendMessageToGroup(topicId, `用户 ${targetChatId} 的状态已重置。`);
+  }
+
+  async function trustUser(targetChatId) {
+    await D1.batch([
+      D1.prepare(
+        `INSERT INTO user_states (chat_id, is_blocked, is_trusted, approval_status)
+         VALUES (?, 0, 1, 'approved')
+         ON CONFLICT(chat_id) DO UPDATE SET
+           is_blocked = 0,
+           is_trusted = 1,
+           approval_status = 'approved',
+           held_msg_id = NULL,
+           held_text = NULL,
+           held_reason = NULL,
+           review_msg_id = NULL`
+      ).bind(targetChatId),
+      D1.prepare(
+        `UPDATE chat_topic_mappings
+         SET admin_replied = 1, spam_score = 0, spam_reason = NULL, scanned_at = ?
+         WHERE chat_id = ?`
+      ).bind(nowSec(), targetChatId)
+    ]);
   }
 
   async function handleQuickAdminCommand(topicId, currentPrivateChatId, msgText) {
     const parts = msgText.trim().split(/\s+/);
     const cmd = parts[0].replace(/^\/|@\w+$/g, '').toLowerCase();
     const targetId = parts[1] && /^-?\d+$/.test(parts[1]) ? parts[1] : currentPrivateChatId;
+    if (!targetId) {
+      await sendMessageToGroup(topicId, `用法：/${cmd} <chat_id>`);
+      return;
+    }
 
     if (cmd === 'block') {
       await blockUser(targetId);
-      await sendMessageToTopic(topicId, `🚫 用户 ${targetId} 已被拉黑，消息将不再转发。`);
+      await sendMessageToGroup(topicId, `🚫 用户 ${targetId} 已被拉黑，消息将不再转发。`);
     } else if (cmd === 'unblock') {
       await unblockUser(targetId);
-      await sendMessageToTopic(topicId, `✅ 用户 ${targetId} 已解除拉黑并清除验证冷却。`);
+      await sendMessageToGroup(topicId, `✅ 用户 ${targetId} 已解除拉黑并清除验证冷却。`);
     } else if (cmd === 'verify_user') {
       await markVerified(targetId);
-      await sendMessageToTopic(topicId, `✅ 已手动将用户 ${targetId} 标记为验证通过（有效期 24 小时）。`);
+      await sendMessageToGroup(topicId, `✅ 已手动将用户 ${targetId} 标记为验证通过（有效期 24 小时）。`);
+    } else if (cmd === 'keep') {
+      await trustUser(targetId);
+      await sendMessageToGroup(topicId, `🛡️ 已将用户 ${targetId} 标记为信任联系人，智能广告清理将永久跳过该话题。`);
     }
   }
 
@@ -1640,8 +2147,18 @@ function makeBot(env, ctx, origin) {
     const mapping = extraBatch[1]?.results?.[0] || null;
     const sec = nowSec();
     const blocked = asBool(state.is_blocked);
-    const verified = asBool(state.is_verified) && state.verified_expiry && sec < Number(state.verified_expiry);
-    const remainHours = verified ? ((Number(state.verified_expiry) - sec) / 3600).toFixed(1) : '0';
+    const verified = asBool(state.is_verified) && (
+      VERIFY_TTL_HOURS === 0
+        ? (!state.verified_expiry || sec < Number(state.verified_expiry))
+        : (!!state.verified_expiry && sec < Number(state.verified_expiry))
+    );
+    const trusted = asBool(state.is_trusted) || state.approval_status === 'approved';
+    const remainHoursNum = verified && state.verified_expiry ? ((Number(state.verified_expiry) - sec) / 3600) : 0;
+    const verifiedDesc = !verified
+      ? '⏳ 未验证 / 已过期'
+      : (VERIFY_TTL_HOURS === 0 || remainHoursNum > 8760)
+        ? '✅ 已永久记忆验证（除非触发频繁刷屏）'
+        : `✅ 已验证（剩余 ${remainHoursNum.toFixed(1)} 小时）`;
     const locked = state.verify_locked_until && Number(state.verify_locked_until) > sec
       ? `冷却中（剩余 ${Math.ceil((Number(state.verify_locked_until) - sec) / 60)} 分钟）`
       : '无';
@@ -1657,8 +2174,8 @@ function makeBot(env, ctx, origin) {
       `━━━━━━━━━━━━━━\n` +
       `• 用户 ID：${privateChatId}\n` +
       `• 话题 ID：${mapping?.topic_id || topicId}\n` +
-      `• 拉黑状态：${blocked ? '🚫 已拉黑' : '✅ 正常'}\n` +
-      `• 验证状态：${verified ? `✅ 已验证（剩余 ${remainHours} 小时）` : '⏳ 未验证 / 已过期'}\n` +
+      `• 拉黑状态：${blocked ? '🚫 已拉黑' : (trusted ? '🛡️ 信任联系人' : '✅ 正常')}\n` +
+      `• 验证状态：${verifiedDesc}\n` +
       `• 连续答错：${Number(state.verify_attempts) || 0} / ${MAX_VERIFY_FAILS} 次（锁定：${locked}）\n` +
       `• 当前分钟消息数：${recentRate} / ${MAX_MESSAGES_PER_MINUTE}\n` +
       `• 最近活跃时间：${lastActiveStr}\n` +
@@ -1668,20 +2185,31 @@ function makeBot(env, ctx, origin) {
 
   async function blockUser(targetChatId) {
     await D1.prepare(
-      `INSERT INTO user_states (chat_id, is_blocked) VALUES (?, 1)
-       ON CONFLICT(chat_id) DO UPDATE SET is_blocked = 1`
+      `INSERT INTO user_states (chat_id, is_blocked, is_trusted, approval_status, held_msg_id, held_text, held_reason, review_msg_id)
+       VALUES (?, 1, 0, 'none', NULL, NULL, NULL, NULL)
+       ON CONFLICT(chat_id) DO UPDATE SET
+         is_blocked = 1,
+         is_trusted = 0,
+         approval_status = 'none',
+         held_msg_id = NULL,
+         held_text = NULL,
+         held_reason = NULL,
+         review_msg_id = NULL`
     ).bind(targetChatId).run();
   }
 
   async function unblockUser(targetChatId) {
     await D1.prepare(
-      `INSERT INTO user_states (chat_id, is_blocked, is_first_verification, verify_attempts, verify_locked_until)
-       VALUES (?, 0, 1, 0, NULL)
+      `INSERT INTO user_states (chat_id, is_blocked, is_first_verification, verify_attempts, verify_locked_until, approval_status, held_msg_id, held_text)
+       VALUES (?, 0, 1, 0, NULL, 'none', NULL, NULL)
        ON CONFLICT(chat_id) DO UPDATE SET
          is_blocked = 0,
          is_first_verification = 1,
          verify_attempts = 0,
-         verify_locked_until = NULL`
+         verify_locked_until = NULL,
+         approval_status = 'none',
+         held_msg_id = NULL,
+         held_text = NULL`
     ).bind(targetChatId).run();
   }
 
@@ -1730,11 +2258,15 @@ function makeBot(env, ctx, origin) {
       return;
     }
 
-    // 2) 人机验证与防刷限流检查
+    // 2) 人机验证与防刷限流检查（首次验证通过后默认永久记忆，仅在触发每分钟频繁刷屏上限时撤回验证要求重验）
     const verificationEnabled = (await getSetting('verification_enabled')) !== 'false';
     if (verificationEnabled) {
       const sec = nowSec();
-      const isVerified = asBool(state.is_verified) && state.verified_expiry && sec < Number(state.verified_expiry);
+      const isVerified = asBool(state.is_verified) && (
+        VERIFY_TTL_HOURS === 0
+          ? (!state.verified_expiry || sec < Number(state.verified_expiry))
+          : (!!state.verified_expiry && sec < Number(state.verified_expiry))
+      );
 
       if (isVerified) {
         if (rateCount > MAX_MESSAGES_PER_MINUTE) {
@@ -1782,12 +2314,20 @@ function makeBot(env, ctx, origin) {
         : '你好，欢迎使用私聊机器人，现在发送信息吧！';
       await sendMessageToUser(chatId, welcome);
       const userInfo = await getUserInfo(chatId, message.from);
-      await getOrCreateTopic(chatId, userInfo);
+      await maybePreCreateTopicForCleanUser(chatId, userInfo, state);
       return;
     }
 
-    // 4) 转发用户消息至对应群话题
-    await forwardToTopic(chatId, message);
+    // 4) 若该用户的首条疑似广告消息正在 General 等待管理员点“同意”，阻止继续刷屏并礼貌提示
+    if (state.approval_status === 'pending' && !asBool(state.is_trusted)) {
+      if (rateCount <= 2) {
+        await sendMessageToUser(chatId, '⏳ 您的消息正在等待管理员同意后建立会话，请耐心等待，无需重复发送。');
+      }
+      return;
+    }
+
+    // 5) 转发用户消息至对应群话题（或拦截进入 General 疑似广告审核门禁）
+    await forwardToTopic(chatId, message, state);
   }
 
   function classifyTopicError(description) {
@@ -1866,15 +2406,161 @@ function makeBot(env, ctx, origin) {
     return { status: 'ok', probed: false };
   }
 
-  async function forwardToTopic(chatId, message) {
+  // 将疑似广告或严格门禁下的陌生人首信暂存并投递到 General 主话题，由管理员点“同意”后才建话题并转入消息
+  async function quarantineToGeneralForApproval(chatId, userInfo, message, reasonLabel, riskScore, preMapping) {
+    if (preMapping && Number(preMapping.user_msg_count || 0) === 0 && !asBool(preMapping.admin_replied)) {
+      await D1.prepare('DELETE FROM chat_topic_mappings WHERE chat_id = ? AND topic_id = ?')
+        .bind(chatId, String(preMapping.topicId)).run();
+      await tg('deleteForumTopic', {
+        chat_id: GROUP_ID,
+        message_thread_id: Number(preMapping.topicId)
+      });
+    }
+
+    const nickname = userInfo.nickname || userInfo.username || `User_${chatId}`;
+    const uname = userInfo.rawUsername ? `@${userInfo.rawUsername}` : '无用户名';
+    const sig = extractMessageSignals(message);
+    const rawText = message.text || '';
+    const rawBody = String(rawText || message.caption || '').trim();
+    const previewContent = sliceCodePoints(
+      `${sig.mediaTypeLabel ? sig.mediaTypeLabel + ' ' : ''}${rawBody || '(无文字说明媒体消息)'}`.replace(/\s+/g, ' ').trim(),
+      240
+    );
+
+    const cardLines = [
+      riskScore >= 35 ? '🚨 疑似广告拦截审核' : '🔔 新访客首信对话审核',
+      '━━━━━━━━━━━━━━',
+      `👤 用户：${nickname} (${uname})`,
+      `🆔 ID：${chatId}`,
+      `🚩 触发原因：${reasonLabel}${riskScore > 0 ? `（风险分 ${riskScore}）` : ''}`
+    ];
+    if (userInfo.bio) {
+      cardLines.push(`📝 个人简介：${sliceCodePoints(userInfo.bio.replace(/\s+/g, ' '), 120)}`);
+    }
+    if (userInfo.hasPersonalChannel && userInfo.personalChannelTitle) {
+      cardLines.push(`📢 主页绑定频道：${sliceCodePoints(userInfo.personalChannelTitle, 60)}`);
+    }
+    cardLines.push(
+      `💬 待审内容：${previewContent}`,
+      '━━━━━━━━━━━━━━',
+      '点击「同意并建话题」后将自动为该用户建话题并送达此消息：'
+    );
+
+    const reviewButtons = [
+      [
+        { text: '✅ 同意并建话题', callback_data: `appr_ok_${chatId}` },
+        { text: '🚫 拒绝并拉黑', callback_data: `appr_block_${chatId}` }
+      ],
+      [
+        { text: '🙈 忽略本次', callback_data: `appr_ignore_${chatId}` }
+      ]
+    ];
+
+    const sentCard = await sendMessageToGroup(null, cardLines.join('\n'), {
+      reply_markup: { inline_keyboard: reviewButtons }
+    });
+
+    if (!sentCard.ok) {
+      console.error('Failed to send General approval card:', sentCard.description);
+      return false;
+    }
+
+    const reviewMsgId = sentCard.result?.message_id ? String(sentCard.result.message_id) : null;
+    const prevQ = Number(await getSetting('quarantined_ads_count')) || 0;
+    await D1.batch([
+      D1.prepare(
+        `UPDATE user_states
+         SET approval_status = 'pending', held_msg_id = ?, held_text = ?, held_reason = ?, review_msg_id = ?
+         WHERE chat_id = ?`
+      ).bind(String(message.message_id), rawText || null, reasonLabel, reviewMsgId, chatId),
+      D1.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('quarantined_ads_count', ?)").bind(String(prevQ + 1))
+    ]);
+
+    await sendMessageToUser(
+      chatId,
+      '⏳ 您的消息已提交管理员审核，管理员点击同意后将立即送达并开启对话，请稍候。'
+    );
+    return true;
+  }
+
+  async function forwardToTopic(chatId, message, preloadedState = null) {
     const userInfo = await getUserInfo(chatId, message.from);
     const nickname = userInfo.nickname || userInfo.username;
     const rawText = message.text || '';
+    const contentSample = sliceCodePoints(String(rawText || message.caption || '').trim(), 300);
+
+    // 一次性批量读取当前话题映射与反广告/门禁配置，节省 D1 往返开销
+    const preBatch = await D1.batch([
+      D1.prepare('SELECT topic_id, verified_at, last_active, admin_replied, user_msg_count FROM chat_topic_mappings WHERE chat_id = ?').bind(chatId),
+      D1.prepare("SELECT key, value FROM settings WHERE key IN ('ad_shield_enabled', 'stranger_gate_mode')")
+    ]);
+    const rawMapRow = preBatch[0]?.results?.[0] || null;
+    const preMapping = rawMapRow
+      ? {
+          topicId: String(rawMapRow.topic_id),
+          verified_at: rawMapRow.verified_at,
+          last_active: rawMapRow.last_active,
+          admin_replied: rawMapRow.admin_replied,
+          user_msg_count: rawMapRow.user_msg_count,
+          fresh: false
+        }
+      : null;
+    const cfgMap = Object.fromEntries((preBatch[1]?.results || []).map((r) => [r.key, r.value]));
+    const shieldEnabled = cfgMap.ad_shield_enabled !== 'false';
+    const rawGate = (cfgMap.stranger_gate_mode || ENV_STRANGER_GATE_RAW || 'smart').toLowerCase();
+    const gateMode = (rawGate === 'strict' || rawGate === 'auto_only') ? rawGate : 'smart';
+
+    const stateObj = preloadedState || await getState(chatId);
+    const isTrusted = asBool(stateObj?.is_trusted) || stateObj?.approval_status === 'approved' || asBool(preMapping?.admin_replied);
+
+    // 实时智能反广告护盾 + General 疑似广告审核门禁（对尚未获得信任的新访客生效）
+    if (!isTrusted) {
+      const msgSignals = extractMessageSignals(message);
+      const risk = evaluateAdRisk({
+        nickname,
+        username: userInfo.rawUsername || '',
+        bio: userInfo.bio || '',
+        messageText: contentSample,
+        hasPersonalChannel: !!userInfo.hasPersonalChannel,
+        hasBusinessIntro: !!userInfo.hasBusinessIntro,
+        msgSignals,
+        isDeactivated: !!userInfo.isDeactivated,
+        adminReplied: false,
+        totalMsgs: Number(preMapping?.user_msg_count) || 0,
+        ageSeconds: 0
+      });
+
+      // 1) 高确信黑灰产垃圾广告 (score >= 85)：直接自动拉黑并秒删刚预建的空话题，零打扰
+      if (shieldEnabled && risk.tier === 'high' && risk.score >= 85) {
+        await blockUser(chatId);
+        const prevCnt = Number(await getSetting('intercepted_ads_count')) || 0;
+        await setSetting('intercepted_ads_count', String(prevCnt + 1));
+        if (preMapping && Number(preMapping.user_msg_count || 0) <= 2) {
+          await D1.prepare('DELETE FROM chat_topic_mappings WHERE chat_id = ? AND topic_id = ?')
+            .bind(chatId, String(preMapping.topicId)).run();
+          await tg('deleteForumTopic', {
+            chat_id: GROUP_ID,
+            message_thread_id: Number(preMapping.topicId)
+          });
+        }
+        await sendMessageToUser(chatId, '⚠️ 您的消息触发反垃圾广告风控已被系统自动拦截。');
+        return;
+      }
+
+      // 2) 疑似广告 (35 <= score < 85) 或 严格陌生人首信全审模式：拦截到 General 主话题提示管理员点“同意”后才放行
+      const shouldQuarantine = gateMode === 'strict' || (shieldEnabled && gateMode === 'smart' && risk.tier === 'quarantine');
+      if (shouldQuarantine) {
+        const reasonText = risk.reason || '严格门禁：新访客首次发起对话需管理员同意';
+        const heldOk = await quarantineToGeneralForApproval(chatId, userInfo, message, reasonText, risk.score, preMapping);
+        if (heldOk) return;
+      }
+    }
+
     const formattedText = rawText ? `${nickname}:\n${rawText}` : '';
     const isSendablePlainText = !!rawText && formattedText.length <= 4000;
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      const mapping = await getOrCreateTopic(chatId, userInfo);
+      const mapping = (attempt === 0 && preMapping) ? preMapping : await getOrCreateTopic(chatId, userInfo);
       if (!mapping) {
         await sendMessageToUser(chatId, '无法创建话题，请稍后再试或联系管理员。');
         return;
@@ -1921,14 +2607,21 @@ function makeBot(env, ctx, origin) {
 
       if (status === 'ok') {
         const ts = nowSec();
+        const previewVal = contentSample || null;
         if (verifiedNow) {
           await D1.prepare(
-            'UPDATE chat_topic_mappings SET last_active = ?, verified_at = ? WHERE chat_id = ? AND topic_id = ?'
-          ).bind(ts, ts, chatId, String(topicId)).run();
+            `UPDATE chat_topic_mappings
+             SET last_active = ?, verified_at = ?, user_msg_count = COALESCE(user_msg_count, 0) + 1,
+                 last_msg_preview = COALESCE(?, last_msg_preview), nickname_snapshot = ?
+             WHERE chat_id = ? AND topic_id = ?`
+          ).bind(ts, ts, previewVal, nickname, chatId, String(topicId)).run();
         } else {
           await D1.prepare(
-            'UPDATE chat_topic_mappings SET last_active = ? WHERE chat_id = ? AND topic_id = ?'
-          ).bind(ts, chatId, String(topicId)).run();
+            `UPDATE chat_topic_mappings
+             SET last_active = ?, user_msg_count = COALESCE(user_msg_count, 0) + 1,
+                 last_msg_preview = COALESCE(?, last_msg_preview), nickname_snapshot = ?
+             WHERE chat_id = ? AND topic_id = ?`
+          ).bind(ts, previewVal, nickname, chatId, String(topicId)).run();
         }
         return;
       }
@@ -1983,13 +2676,25 @@ function makeBot(env, ctx, origin) {
     }
 
     const r = data.result || {};
+    const isDeactivated = !r.first_name && !r.last_name && !r.username;
     const rawName = r.first_name ? `${r.first_name}${r.last_name ? ' ' + r.last_name : ''}` : '';
     const nickname = sanitizeTopicTitle(rawName, r.username || `User_${chatId}`);
+    const bio = r.bio ? sliceCodePoints(String(r.bio).trim(), 300) : '';
+    const hasPersonalChannel = !!(r.personal_chat && r.personal_chat.id);
+    const personalChannelTitle = r.personal_chat
+      ? String(r.personal_chat.title || r.personal_chat.username || '').trim()
+      : '';
+    const hasBusinessIntro = !!(r.business_intro || r.business_location || r.business_opening_hours);
     const info = {
       id: r.id || chatId,
       username: r.username || `User_${chatId}`,
       rawUsername: r.username || null,
-      nickname
+      nickname,
+      bio,
+      hasPersonalChannel,
+      personalChannelTitle,
+      hasBusinessIntro,
+      isDeactivated
     };
     userInfoCache.set(chatId, info, 10 * 60 * 1000);
     return info;
@@ -1997,13 +2702,15 @@ function makeBot(env, ctx, origin) {
 
   async function getMapping(chatId) {
     const row = await D1.prepare(
-      'SELECT topic_id, verified_at, last_active FROM chat_topic_mappings WHERE chat_id = ?'
+      'SELECT topic_id, verified_at, last_active, admin_replied, user_msg_count FROM chat_topic_mappings WHERE chat_id = ?'
     ).bind(chatId).first();
     return row
       ? {
           topicId: String(row.topic_id),
           verified_at: row.verified_at,
           last_active: row.last_active,
+          admin_replied: row.admin_replied,
+          user_msg_count: row.user_msg_count,
           fresh: false
         }
       : null;
@@ -2026,14 +2733,23 @@ function makeBot(env, ctx, origin) {
           if (!topicId) return null;
 
           const ts = nowSec();
+          const nickSnap = userInfo.nickname || userInfo.username || `User_${chatId}`;
           await D1.prepare(
-            'INSERT OR REPLACE INTO chat_topic_mappings (chat_id, topic_id, last_active, verified_at) VALUES (?, ?, ?, ?)'
-          ).bind(chatId, String(topicId), ts, ts).run();
+            `INSERT INTO chat_topic_mappings (chat_id, topic_id, last_active, verified_at, nickname_snapshot)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(chat_id) DO UPDATE SET
+               topic_id = excluded.topic_id,
+               last_active = excluded.last_active,
+               verified_at = excluded.verified_at,
+               nickname_snapshot = COALESCE(excluded.nickname_snapshot, chat_topic_mappings.nickname_snapshot)`
+          ).bind(chatId, String(topicId), ts, ts, nickSnap).run();
 
           return {
             topicId: String(topicId),
             verified_at: ts,
             last_active: ts,
+            admin_replied: 0,
+            user_msg_count: 0,
             fresh: true
           };
         } finally {
@@ -2236,7 +2952,7 @@ function makeBot(env, ctx, origin) {
   }
 
   async function markVerified(chatId) {
-    const verifiedUntil = nowSec() + VERIFIED_TTL_SECONDS;
+    const verifiedUntil = nowSec() + EFFECTIVE_VERIFIED_TTL_SECONDS;
     const windowMs = nowMs();
     await D1.batch([
       D1.prepare(
@@ -2262,6 +2978,33 @@ function makeBot(env, ctx, origin) {
     ]);
   }
 
+  // 仅在用户资料干净且未开启“陌生人全审严格门禁”时预建话题，避免广告号刚过验证就在左侧列表制造空垃圾话题
+  async function maybePreCreateTopicForCleanUser(chatId, info, stateObj = null) {
+    const st = stateObj || await getState(chatId);
+    if (asBool(st?.is_trusted) || st?.approval_status === 'approved') {
+      await getOrCreateTopic(chatId, info);
+      return;
+    }
+    const gateMode = await getStrangerGateMode();
+    if (gateMode === 'strict') return;
+
+    const shieldEnabled = (await getSetting('ad_shield_enabled')) !== 'false';
+    if (shieldEnabled) {
+      const profileRisk = evaluateAdRisk({
+        nickname: info.nickname,
+        username: info.rawUsername || '',
+        bio: info.bio || '',
+        hasPersonalChannel: !!info.hasPersonalChannel,
+        hasBusinessIntro: !!info.hasBusinessIntro,
+        isDeactivated: !!info.isDeactivated
+      });
+      if (profileRisk.score >= 35) {
+        return;
+      }
+    }
+    await getOrCreateTopic(chatId, info);
+  }
+
   async function onVerifiedSuccess(chatId) {
     const header = await getVerificationSuccessHeader();
     const textBody = header
@@ -2269,7 +3012,7 @@ function makeBot(env, ctx, origin) {
       : '✅ 验证成功！\n你好，欢迎使用私聊机器人，现在可以发送消息了。';
     await sendMessageToUser(chatId, textBody);
     const info = await getUserInfo(chatId);
-    await getOrCreateTopic(chatId, info);
+    await maybePreCreateTopicForCleanUser(chatId, info);
   }
 
   // Telegram 内联按钮验证回调处理 (Issues #5, #11, #14)
@@ -2417,6 +3160,9 @@ function makeBot(env, ctx, origin) {
        <div><a class="sub-link" href="/verify?t=${escapeHtml(token)}&amp;refresh=1">🔄 看不清？点击换一张</a></div>
        <form id="f" method="POST" action="/verify" onsubmit="if(window._s)return false;window._s=true;">
          <input type="hidden" name="t" value="${escapeHtml(token)}">
+         <div style="position:absolute;left:-9999px;top:-9999px" aria-hidden="true">
+           <input type="text" name="website_url" tabindex="-1" autocomplete="off">
+         </div>
          <div>
            <input class="input-box" type="text" name="code" maxlength="5" minlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="5位验证码" required autofocus>
          </div>
@@ -2436,6 +3182,11 @@ function makeBot(env, ctx, origin) {
       form = await request.formData();
     } catch (_) {
       return htmlCardResponse('请求无效', '<p>表单格式无效，请刷新重试。</p>', 400);
+    }
+
+    // 蜜罐字段防自动化填表爬虫
+    if (String(form.get('website_url') || '').trim() !== '') {
+      return htmlCardResponse('验证拒绝', '<p>检测到异常自动化提交。</p>', 403);
     }
 
     const token = String(form.get('t') || '').trim();
@@ -2623,6 +3374,451 @@ function makeBot(env, ctx, origin) {
     return htmlCardResponse('验证成功', '<h3>✅ 验证成功</h3><p>请回到 Telegram 发送消息。</p>', 200);
   }
 
+  // ───────────────────────── 智能历史广告扫描与批量清理中心 ─────────────────────────
+  async function scanHistoricalAdsBatch(batchLimit = ADS_SCAN_BATCH_SIZE) {
+    const sec = nowSec();
+    // 先将旧版 1.x 未回填 last_active 的记录从 message_rates 同步一次
+    await D1.prepare(
+      `UPDATE chat_topic_mappings
+       SET last_active = (
+         SELECT CAST(mr.window_start / 1000 AS INTEGER)
+         FROM message_rates mr
+         WHERE mr.chat_id = chat_topic_mappings.chat_id
+           AND mr.window_start IS NOT NULL
+           AND mr.window_start > 0
+       )
+       WHERE last_active IS NULL`
+    ).run();
+
+    const rowsRes = await D1.prepare(
+      `SELECT m.chat_id, m.topic_id, m.last_active, m.admin_replied, m.user_msg_count,
+              m.last_msg_preview, m.nickname_snapshot,
+              u.is_blocked,
+              r.message_count AS rate_msg_count
+       FROM chat_topic_mappings m
+       LEFT JOIN user_states u ON u.chat_id = m.chat_id
+       LEFT JOIN message_rates r ON r.chat_id = m.chat_id
+       WHERE COALESCE(m.admin_replied, 0) = 0 AND m.scanned_at IS NULL
+       ORDER BY COALESCE(m.last_active, 0) ASC
+       LIMIT ?`
+    ).bind(batchLimit).all();
+
+    const candidates = rowsRes.results || [];
+    let scannedNow = 0;
+
+    for (const row of candidates) {
+      scannedNow++;
+      const isBlocked = asBool(row.is_blocked);
+      let nickname = row.nickname_snapshot || `User_${row.chat_id}`;
+      let username = '';
+      let bio = '';
+      let isDeactivated = false;
+
+      if (!isBlocked) {
+        const chatRes = await tg('getChat', { chat_id: row.chat_id }, 1);
+        if (!chatRes.ok) {
+          if (/deactivated|chat not found|peer_id_invalid|user_is_blocked|forbidden/i.test(chatRes.description || '')) {
+            isDeactivated = true;
+          }
+        } else {
+          const info = chatRes.result || {};
+          if (!info.first_name && !info.last_name && !info.username) {
+            isDeactivated = true;
+            nickname = '已注销账号';
+          } else {
+            const fullName = info.first_name
+              ? `${info.first_name}${info.last_name ? ' ' + info.last_name : ''}`
+              : '';
+            nickname = sanitizeTopicTitle(fullName, info.username || nickname);
+            username = info.username || '';
+            bio = info.bio ? sliceCodePoints(String(info.bio).trim(), 300) : '';
+          }
+        }
+      }
+
+      const totalMsgs = Math.max(Number(row.user_msg_count) || 0, Number(row.rate_msg_count) || 0);
+      const ageSeconds = row.last_active ? Math.max(0, sec - Number(row.last_active)) : 7 * 86400;
+      const risk = evaluateAdRisk({
+        nickname,
+        username,
+        bio,
+        messageText: row.last_msg_preview || '',
+        isDeactivated,
+        isBlocked,
+        adminReplied: false,
+        totalMsgs,
+        ageSeconds
+      });
+
+      await D1.prepare(
+        `UPDATE chat_topic_mappings
+         SET spam_score = ?, spam_reason = ?, scanned_at = ?, nickname_snapshot = ?
+         WHERE chat_id = ? AND topic_id = ?`
+      ).bind(risk.score, risk.reason, sec, nickname, row.chat_id, row.topic_id).run();
+    }
+
+    return scannedNow;
+  }
+
+  async function purgeFlaggedTopics(tierMode, currentTopicId = null, batchLimit = ADS_DELETE_BATCH_SIZE) {
+    const excludeTid = currentTopicId ? String(currentTopicId) : '';
+    const sql = tierMode === 'suspect'
+      ? `SELECT chat_id, topic_id, nickname_snapshot, spam_reason
+         FROM chat_topic_mappings
+         WHERE COALESCE(admin_replied, 0) = 0
+           AND spam_score >= 40 AND spam_score < 80
+           AND topic_id != ?
+         LIMIT ?`
+      : `SELECT chat_id, topic_id, nickname_snapshot, spam_reason
+         FROM chat_topic_mappings
+         WHERE COALESCE(admin_replied, 0) = 0
+           AND spam_score >= 80
+           AND topic_id != ?
+         LIMIT ?`;
+
+    const rowsRes = await D1.prepare(sql).bind(excludeTid, batchLimit).all();
+    const targets = rowsRes.results || [];
+    let deletedCount = 0;
+
+    for (const row of targets) {
+      const delTopicRes = await tg('deleteForumTopic', {
+        chat_id: GROUP_ID,
+        message_thread_id: Number(row.topic_id)
+      });
+      const alreadyGone = !delTopicRes.ok &&
+        /thread not found|topic_deleted|topic_id_invalid|message_id_invalid/i.test(delTopicRes.description || '');
+
+      if (delTopicRes.ok || alreadyGone) {
+        await D1.prepare('DELETE FROM chat_topic_mappings WHERE chat_id = ? AND topic_id = ?')
+          .bind(row.chat_id, row.topic_id).run();
+        if (tierMode === 'high') {
+          await blockUser(row.chat_id);
+        }
+        deletedCount++;
+      } else {
+        console.error('purgeFlaggedTopics deleteForumTopic failed:', row.topic_id, delTopicRes.description);
+      }
+    }
+
+    return { attempted: targets.length, deletedCount };
+  }
+
+  async function buildAdsCleanerReport(currentTopicId = null, actionBanner = '') {
+    const excludeTid = currentTopicId ? String(currentTopicId) : '';
+    const batchRes = await D1.batch([
+      D1.prepare('SELECT COUNT(*) AS total FROM chat_topic_mappings'),
+      D1.prepare('SELECT COUNT(*) AS trusted FROM chat_topic_mappings WHERE COALESCE(admin_replied, 0) = 1'),
+      D1.prepare('SELECT COUNT(*) AS unscanned FROM chat_topic_mappings WHERE COALESCE(admin_replied, 0) = 0 AND scanned_at IS NULL'),
+      D1.prepare(
+        `SELECT chat_id, topic_id, nickname_snapshot, spam_score, spam_reason
+         FROM chat_topic_mappings
+         WHERE COALESCE(admin_replied, 0) = 0 AND spam_score >= 80 AND topic_id != ?
+         ORDER BY spam_score DESC, COALESCE(last_active, 0) ASC`
+      ).bind(excludeTid),
+      D1.prepare(
+        `SELECT chat_id, topic_id, nickname_snapshot, last_active, spam_reason
+         FROM chat_topic_mappings
+         WHERE COALESCE(admin_replied, 0) = 0 AND spam_score >= 40 AND spam_score < 80 AND topic_id != ?
+         ORDER BY COALESCE(last_active, 0) ASC`
+      ).bind(excludeTid),
+      D1.prepare("SELECT key, value FROM settings WHERE key IN ('ad_shield_enabled', 'intercepted_ads_count', 'quarantined_ads_count', 'stranger_gate_mode')")
+    ]);
+
+    const total = Number(batchRes[0]?.results?.[0]?.total) || 0;
+    const trusted = Number(batchRes[1]?.results?.[0]?.trusted) || 0;
+    const unscanned = Number(batchRes[2]?.results?.[0]?.unscanned) || 0;
+    const highList = batchRes[3]?.results || [];
+    const suspectList = batchRes[4]?.results || [];
+    const settingsMap = Object.fromEntries((batchRes[5]?.results || []).map((r) => [r.key, r.value]));
+    const shieldOn = settingsMap.ad_shield_enabled !== 'false';
+    const interceptedTotal = Number(settingsMap.intercepted_ads_count) || 0;
+    const quarantinedTotal = Number(settingsMap.quarantined_ads_count) || 0;
+    const rawGate = (settingsMap.stranger_gate_mode || ENV_STRANGER_GATE_RAW || 'smart').toLowerCase();
+    const gateMode = (rawGate === 'strict' || rawGate === 'auto_only') ? rawGate : 'smart';
+    const scannedDone = Math.max(0, total - trusted - unscanned);
+    const needScanTotal = Math.max(0, total - trusted);
+
+    const lines = [
+      '🧹 智能广告话题扫描与清理中心',
+      '━━━━━━━━━━━━━━'
+    ];
+    if (actionBanner) {
+      lines.push(`✨ ${actionBanner}`, '━━━━━━━━━━━━━━');
+    }
+    lines.push(
+      `📊 话题总览：共 ${total} 个（🛡️ 已回复/加白保护：${trusted} 个）`,
+      `🔍 扫描进度：${scannedDone} / ${needScanTotal} 个${unscanned > 0 ? `（待扫 ${unscanned} 个）` : '（已全部扫完）'}`,
+      `🛡️ 实时反广告护盾：${shieldOn ? '✅ 已开启' : '⏸️ 已关闭'}（已自动拦截 ${interceptedTotal} 条 | General 待审拦截 ${quarantinedTotal} 条）`,
+      `🚪 新访客门禁策略：${formatStrangerGateLabel(gateMode)}`,
+      `🎯 高确信广告 / 销号死号 / 黑名单残留：${highList.length} 个`,
+      `🕵️ 疑似单次群发旧话题 (>24h未互动)：${suspectList.length} 个`
+    );
+
+    if (highList.length > 0) {
+      lines.push('\n🎯【高确信广告与死号预览】（可放心一键清理）：');
+      for (const item of highList.slice(0, 10)) {
+        const name = sliceCodePoints(item.nickname_snapshot || `User_${item.chat_id}`, 18);
+        lines.push(`• ${name} (${item.chat_id}) — ${item.spam_reason || '高危广告'}`);
+      }
+      if (highList.length > 10) {
+        lines.push(`  …等共 ${highList.length} 个广告/死号话题`);
+      }
+    }
+
+    if (suspectList.length > 0) {
+      lines.push('\n🕵️【疑似“发完即走”旧话题预览】（可用 /keep <ID> 加白保护）：');
+      for (const item of suspectList.slice(0, 8)) {
+        const name = sliceCodePoints(item.nickname_snapshot || `User_${item.chat_id}`, 16);
+        const dateStr = item.last_active
+          ? new Date(Number(item.last_active) * 1000).toISOString().substring(0, 10)
+          : '早期记录';
+        lines.push(`• ${name} (${item.chat_id}) [${dateStr}] — ${item.spam_reason || '长期未互动'}`);
+      }
+      if (suspectList.length > 8) {
+        lines.push(`  …等共 ${suspectList.length} 个疑似旧话题`);
+      }
+    }
+
+    if (unscanned === 0 && highList.length === 0 && suspectList.length === 0) {
+      lines.push('\n✅ 当前群组非常干净，未发现残留广告或死号话题！');
+    }
+
+    const keyboard = [];
+    if (unscanned > 0) {
+      keyboard.push([{ text: `▶️ 继续智能扫描剩余 (${unscanned} 个)`, callback_data: 'ads_scan' }]);
+    }
+    if (highList.length > 0) {
+      keyboard.push([{ text: `🧹 一键清理高确信广告/死号 (${highList.length} 个)`, callback_data: 'ads_clean_high' }]);
+    }
+    if (suspectList.length > 0) {
+      keyboard.push([{ text: `🗑️ 清理疑似单次群发旧话题 (${suspectList.length} 个)`, callback_data: 'ads_clean_suspect' }]);
+    }
+    keyboard.push([
+      { text: '🔄 重新全量扫描', callback_data: 'ads_rescan' },
+      { text: `🛡️ 实时拦截: ${shieldOn ? '开启' : '关闭'}`, callback_data: 'ads_toggle_shield' }
+    ]);
+    keyboard.push([
+      { text: `🚪 门禁: ${formatStrangerGateShort(gateMode)}`, callback_data: 'ads_cycle_gate' }
+    ]);
+
+    return {
+      text: sliceCodePoints(lines.join('\n'), 3950),
+      reply_markup: { inline_keyboard: keyboard }
+    };
+  }
+
+  async function handleCleanAdsCommand(topicId, editMessageId = null) {
+    const lockName = 'ads:cleaner';
+    const owner = randHex(8);
+    let banner = '';
+    if (await acquireLock(lockName, owner, 25000)) {
+      try {
+        const scanned = await scanHistoricalAdsBatch(ADS_SCAN_BATCH_SIZE);
+        if (scanned > 0) {
+          banner = `本次已智能扫描 ${scanned} 个话题`;
+        }
+      } finally {
+        await releaseLock(lockName, owner);
+      }
+    } else {
+      banner = '后台正在执行另一批扫描任务，已展示当前最新进度';
+    }
+
+    const panel = await buildAdsCleanerReport(topicId, banner);
+    await editOrSendGroupMessage(topicId, editMessageId, panel.text, { reply_markup: panel.reply_markup });
+  }
+
+  async function handleAdsCallback(cb) {
+    const chatId = String(cb.message?.chat?.id ?? '');
+    if (chatId !== GROUP_ID) {
+      await answerCb(cb.id);
+      return;
+    }
+    if (!(await checkIfAdmin(cb.from?.id))) {
+      await answerCb(cb.id, '只有管理员可以使用此功能', true);
+      return;
+    }
+
+    const action = String(cb.data || '');
+    const rawTopicId = cb.message?.message_thread_id;
+    const topicId = rawTopicId && Number(rawTopicId) > 0 ? rawTopicId : null;
+    const messageId = cb.message?.message_id;
+
+    if (action === 'ads_toggle_shield') {
+      const next = (await getSetting('ad_shield_enabled')) === 'false';
+      await setSetting('ad_shield_enabled', String(next));
+      await answerCb(cb.id, `实时广告拦截护盾已${next ? '开启' : '关闭'}`);
+      const panel = await buildAdsCleanerReport(topicId, `实时广告拦截护盾已${next ? '开启' : '关闭'}`);
+      await editOrSendGroupMessage(topicId, messageId, panel.text, { reply_markup: panel.reply_markup });
+      return;
+    }
+
+    if (action === 'ads_cycle_gate') {
+      const cur = await getStrangerGateMode();
+      const order = ['smart', 'strict', 'auto_only'];
+      const nextGate = order[(order.indexOf(cur) + 1) % order.length];
+      await setSetting('stranger_gate_mode', nextGate);
+      const label = formatStrangerGateLabel(nextGate);
+      await answerCb(cb.id, `已切换为：${formatStrangerGateShort(nextGate)}`);
+      const panel = await buildAdsCleanerReport(topicId, `门禁策略已切换为：${label}`);
+      await editOrSendGroupMessage(topicId, messageId, panel.text, { reply_markup: panel.reply_markup });
+      return;
+    }
+
+    const lockName = 'ads:cleaner';
+    const owner = randHex(8);
+    if (!(await acquireLock(lockName, owner, 25000))) {
+      await answerCb(cb.id, '正在执行扫描或清理，请稍候再点', true);
+      return;
+    }
+
+    let banner = '';
+    try {
+      await answerCb(cb.id, '正在处理，请稍候...');
+      if (action === 'ads_rescan') {
+        await D1.prepare(
+          'UPDATE chat_topic_mappings SET scanned_at = NULL, spam_score = 0, spam_reason = NULL WHERE COALESCE(admin_replied, 0) = 0'
+        ).run();
+        const n = await scanHistoricalAdsBatch(ADS_SCAN_BATCH_SIZE);
+        banner = `已重置并重新扫描 ${n} 个话题`;
+      } else if (action === 'ads_scan') {
+        const n = await scanHistoricalAdsBatch(ADS_SCAN_BATCH_SIZE);
+        banner = n > 0 ? `本批成功扫描 ${n} 个话题` : '所有话题均已扫描完毕';
+      } else if (action === 'ads_clean_high') {
+        const res = await purgeFlaggedTopics('high', topicId, ADS_DELETE_BATCH_SIZE);
+        banner = res.attempted > 0 && res.deletedCount === 0
+          ? '⚠️ 删除话题失败，请检查机器人是否具备群组「管理话题」权限'
+          : `已成功清理并拉黑 ${res.deletedCount} 个高确信广告/死号话题`;
+      } else if (action === 'ads_clean_suspect') {
+        const res = await purgeFlaggedTopics('suspect', topicId, ADS_DELETE_BATCH_SIZE);
+        banner = res.attempted > 0 && res.deletedCount === 0
+          ? '⚠️ 删除话题失败，请检查机器人是否具备群组「管理话题」权限'
+          : `已成功清理 ${res.deletedCount} 个疑似单次群发旧话题`;
+      }
+    } finally {
+      await releaseLock(lockName, owner);
+    }
+
+    const panel = await buildAdsCleanerReport(topicId, banner);
+    await editOrSendGroupMessage(topicId, messageId, panel.text, { reply_markup: panel.reply_markup });
+  }
+
+  // 处理 General 主话题中的「疑似广告 / 新访客对话申请」审核按钮回调 (同意放行并建话题 / 拒绝拉黑 / 忽略)
+  async function handleApprovalCallback(cb) {
+    const groupChatId = String(cb.message?.chat?.id ?? '');
+    if (groupChatId !== GROUP_ID) {
+      await answerCb(cb.id);
+      return;
+    }
+    if (!(await checkIfAdmin(cb.from?.id))) {
+      await answerCb(cb.id, '只有管理员可以审核对话请求', true);
+      return;
+    }
+
+    const match = String(cb.data || '').match(/^appr_(ok|block|ignore)_(-?\d+)$/);
+    if (!match) {
+      await answerCb(cb.id, '无效的审核操作');
+      return;
+    }
+
+    const [, decision, targetChatId] = match;
+    const reviewMessageId = cb.message?.message_id;
+
+    if (decision === 'block') {
+      const existingMap = await getMapping(targetChatId);
+      await blockUser(targetChatId);
+      if (existingMap) {
+        await D1.prepare('DELETE FROM chat_topic_mappings WHERE chat_id = ?').bind(targetChatId).run();
+        await tg('deleteForumTopic', { chat_id: GROUP_ID, message_thread_id: Number(existingMap.topicId) });
+      }
+      await answerCb(cb.id, `🚫 已拒绝并永久拉黑用户 ${targetChatId}`);
+      if (reviewMessageId) await deleteMessage(GROUP_ID, reviewMessageId);
+      return;
+    }
+
+    if (decision === 'ignore') {
+      await D1.prepare(
+        `UPDATE user_states
+         SET approval_status = 'none', held_msg_id = NULL, held_text = NULL, held_reason = NULL, review_msg_id = NULL
+         WHERE chat_id = ?`
+      ).bind(targetChatId).run();
+      await answerCb(cb.id, '已忽略本次待审消息');
+      if (reviewMessageId) await deleteMessage(GROUP_ID, reviewMessageId);
+      return;
+    }
+
+    // decision === 'ok': 同意放行，永久信任该用户，创建专属话题并将刚才暂存的消息自动转入新话题
+    const userRow = await D1.prepare(
+      'SELECT held_msg_id, held_text, approval_status FROM user_states WHERE chat_id = ?'
+    ).bind(targetChatId).first();
+
+    await D1.prepare(
+      `INSERT INTO user_states (chat_id, is_blocked, is_trusted, approval_status, held_msg_id, held_text, held_reason, review_msg_id)
+       VALUES (?, 0, 1, 'approved', NULL, NULL, NULL, NULL)
+       ON CONFLICT(chat_id) DO UPDATE SET
+         is_blocked = 0,
+         is_trusted = 1,
+         approval_status = 'approved',
+         held_msg_id = NULL,
+         held_text = NULL,
+         held_reason = NULL,
+         review_msg_id = NULL`
+    ).bind(targetChatId).run();
+
+    const userInfo = await getUserInfo(targetChatId);
+    const nickname = userInfo.nickname || userInfo.username || `User_${targetChatId}`;
+    const mapping = await getOrCreateTopic(targetChatId, userInfo);
+
+    if (!mapping) {
+      await answerCb(cb.id, '已设为信任用户，但创建话题失败，请检查群话题权限', true);
+      return;
+    }
+
+    const { topicId } = mapping;
+    const heldText = userRow?.held_text ? String(userRow.held_text) : '';
+    const heldMsgId = userRow?.held_msg_id ? Number(userRow.held_msg_id) : 0;
+
+    if (heldText && `${nickname}:\n${heldText}`.length <= 4000) {
+      await sendMessageToTopic(topicId, `${nickname}:\n${heldText}`);
+    } else if (heldMsgId > 0) {
+      let cp = await tg('copyMessage', {
+        chat_id: GROUP_ID,
+        from_chat_id: targetChatId,
+        message_id: heldMsgId,
+        message_thread_id: Number(topicId)
+      });
+      if (!cp.ok) {
+        await tg('forwardMessage', {
+          chat_id: GROUP_ID,
+          from_chat_id: targetChatId,
+          message_id: heldMsgId,
+          message_thread_id: Number(topicId)
+        });
+      }
+    }
+
+    const ts = nowSec();
+    await D1.prepare(
+      `UPDATE chat_topic_mappings
+       SET admin_replied = 1, spam_score = 0, spam_reason = NULL, last_active = ?,
+           user_msg_count = COALESCE(user_msg_count, 0) + 1, nickname_snapshot = ?
+       WHERE chat_id = ? AND topic_id = ?`
+    ).bind(ts, nickname, targetChatId, String(topicId)).run();
+
+    await answerCb(cb.id, '✅ 已同意放行并转入专属话题');
+    if (reviewMessageId) {
+      await editOrSendGroupMessage(
+        null,
+        reviewMessageId,
+        `✅ 已同意放行 ${nickname} (${targetChatId})，刚才拦截的消息已自动转入其专属话题。`
+      );
+    }
+    bg(sendMessageToUser(
+      targetChatId,
+      '✅ 管理员已同意您的对话请求，您刚才发送的消息已转达，现在可以正常聊天了！'
+    ));
+  }
+
   // ───────────────────────── 管理员面板与按钮回调分发 ─────────────────────────
   async function onCallbackQuery(cb) {
     if (!cb || !cb.id) return;
@@ -2638,6 +3834,16 @@ function makeBot(env, ctx, origin) {
       return;
     }
 
+    if (data.startsWith('ads_')) {
+      await handleAdsCallback(cb);
+      return;
+    }
+
+    if (data.startsWith('appr_')) {
+      await handleApprovalCallback(cb);
+      return;
+    }
+
     // 管理员面板回调必须来自后台群组
     const chatId = String(cb.message?.chat?.id ?? '');
     if (chatId !== GROUP_ID) {
@@ -2648,7 +3854,7 @@ function makeBot(env, ctx, origin) {
     const topicId = cb.message?.message_thread_id;
     const messageId = cb.message?.message_id;
     const match = data.match(
-      /^(toggle_verification|toggle_user_raw|cycle_verify_mode|reset_verify|check_blocklist|unblock|block|delete_user)_(-?\d+)$/
+      /^(toggle_verification|toggle_user_raw|cycle_verify_mode|reset_verify|check_blocklist|open_ads_cleaner|trust_user|block_kill|unblock|block|delete_user)_(-?\d+)$/
     );
     if (!match) {
       await answerCb(cb.id, '未知操作');
@@ -2664,7 +3870,22 @@ function makeBot(env, ctx, origin) {
     await answerCb(cb.id);
     if (!topicId) return;
 
-    if (action === 'block') {
+    if (action === 'open_ads_cleaner') {
+      await handleCleanAdsCommand(topicId);
+      return;
+    }
+
+    if (action === 'block_kill') {
+      await blockUser(privateChatId);
+      await D1.prepare('DELETE FROM chat_topic_mappings WHERE chat_id = ?').bind(privateChatId).run();
+      await tg('deleteForumTopic', { chat_id: GROUP_ID, message_thread_id: Number(topicId) });
+      return;
+    }
+
+    if (action === 'trust_user') {
+      await trustUser(privateChatId);
+      await sendMessageToTopic(topicId, `🛡️ 用户 ${privateChatId} 已设为信任联系人，智能广告清理与实时拦截将永久跳过该用户。`);
+    } else if (action === 'block') {
       await blockUser(privateChatId);
       await sendMessageToTopic(topicId, `用户 ${privateChatId} 已被拉黑，消息将不再转发。`);
     } else if (action === 'unblock') {
@@ -2678,8 +3899,9 @@ function makeBot(env, ctx, origin) {
     } else if (action === 'cycle_verify_mode') {
       const currentMode = await getEffectiveVerifyMode();
       const webAvailable = !!((BASE_URL || origin) && (BASE_URL || origin).startsWith('https://'));
-      const modes = ['button'];
+      const modes = [];
       if (webAvailable) modes.push('image');
+      modes.push('button');
       if (HAS_TURNSTILE_KEYS) modes.push('turnstile');
       const nextMode = modes[(modes.indexOf(currentMode) + 1) % modes.length];
       await setSetting('verify_mode', nextMode);
@@ -2729,7 +3951,7 @@ function makeBot(env, ctx, origin) {
     const [batchRes, verifyMode] = await Promise.all([
       D1.batch([
         D1.prepare("SELECT key, value FROM settings WHERE key IN ('verification_enabled', 'user_raw_enabled')"),
-        D1.prepare('SELECT is_blocked, is_verified, verified_expiry, verify_locked_until FROM user_states WHERE chat_id = ?').bind(privateChatId),
+        D1.prepare('SELECT is_blocked, is_verified, verified_expiry, verify_locked_until, is_trusted, approval_status FROM user_states WHERE chat_id = ?').bind(privateChatId),
         D1.prepare("SELECT COUNT(*) AS cnt FROM user_states WHERE is_blocked IN (1, '1', 'true', 'TRUE')")
       ]),
       getEffectiveVerifyMode()
@@ -2743,13 +3965,16 @@ function makeBot(env, ctx, origin) {
     const userRawEnabled = settingsMap.user_raw_enabled === 'true';
     const sec = nowSec();
     const isBlocked = userRow ? asBool(userRow.is_blocked) : false;
-    const isVerified = userRow ? (asBool(userRow.is_verified) && userRow.verified_expiry && sec < Number(userRow.verified_expiry)) : false;
+    const isTrusted = userRow ? (asBool(userRow.is_trusted) || userRow.approval_status === 'approved') : false;
+    const isVerified = userRow
+      ? (asBool(userRow.is_verified) && (VERIFY_TTL_HOURS === 0 ? (!userRow.verified_expiry || sec < Number(userRow.verified_expiry)) : (!!userRow.verified_expiry && sec < Number(userRow.verified_expiry))))
+      : false;
     const isLocked = userRow && userRow.verify_locked_until && Number(userRow.verify_locked_until) > sec;
     const blockedTotal = Number(blockedCountRow?.cnt) || 0;
 
     const userStatusParts = [
-      isBlocked ? '🚫 已拉黑' : '✅ 正常',
-      isVerified ? '已验证' : (isLocked ? '验证冷却中' : '未验证')
+      isBlocked ? '🚫 已拉黑' : (isTrusted ? '🛡️ 信任联系人' : '✅ 正常'),
+      isVerified ? (VERIFY_TTL_HOURS === 0 ? '已永久验证' : '已验证') : (isLocked ? '验证冷却中' : '未验证')
     ];
 
     const panelText =
@@ -2765,6 +3990,10 @@ function makeBot(env, ctx, origin) {
         { text: '解除拉黑', callback_data: `unblock_${privateChatId}` }
       ],
       [
+        { text: '🚫 拉黑并删话题', callback_data: `block_kill_${privateChatId}` },
+        { text: '🛡️ 设为信任用户', callback_data: `trust_user_${privateChatId}` }
+      ],
+      [
         { text: verificationEnabled ? '关闭验证码' : '开启验证码', callback_data: `toggle_verification_${privateChatId}` },
         { text: '查询黑名单', callback_data: `check_blocklist_${privateChatId}` }
       ],
@@ -2773,11 +4002,12 @@ function makeBot(env, ctx, origin) {
         { text: '重置用户验证', callback_data: `reset_verify_${privateChatId}` }
       ],
       [
-        { text: userRawEnabled ? '关闭用户Raw' : '开启用户Raw', callback_data: `toggle_user_raw_${privateChatId}` },
-        { text: 'GitHub项目', url: REPO_URL }
+        { text: '🧹 智能清理广告', callback_data: `open_ads_cleaner_${privateChatId}` },
+        { text: '删除用户', callback_data: `delete_user_${privateChatId}` }
       ],
       [
-        { text: '删除用户', callback_data: `delete_user_${privateChatId}` }
+        { text: userRawEnabled ? '关闭用户Raw' : '开启用户Raw', callback_data: `toggle_user_raw_${privateChatId}` },
+        { text: 'GitHub项目', url: REPO_URL }
       ]
     ];
 
